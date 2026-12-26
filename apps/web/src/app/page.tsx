@@ -102,20 +102,38 @@ interface AiReview {
   llmReviewDurationMs: number;
 }
 
+interface AuditBenchmark {
+  standardToolTokens: number;
+  polypulseTokens: number;
+  tokensSaved: number;
+  reductionPercent: number;
+  estimatedUsdSavedPer1kRuns: number;
+}
+
+interface AuditResult {
+  rust?: RustReport;
+  ai?: AiReview;
+  benchmark?: AuditBenchmark;
+}
+
 interface AuditState {
   jobId: string;
   status: JobStatus;
   progress?: number | { phase?: string; progress?: number };
   attemptsMade?: number;
   failedReason?: string;
+  result?: AuditResult;
   rust?: RustReport;
   ai?: AiReview;
-  benchmark?: {
-    standardToolTokens: number;
-    polypulseTokens: number;
-    tokensSaved: number;
-    reductionPercent: number;
-    estimatedUsdSavedPer1kRuns: number;
+  benchmark?: AuditBenchmark;
+}
+
+function normalizeAuditState(state: AuditState): AuditState {
+  return {
+    ...state,
+    rust: state.rust ?? state.result?.rust,
+    ai: state.ai ?? state.result?.ai,
+    benchmark: state.benchmark ?? state.result?.benchmark,
   };
 }
 
@@ -609,7 +627,7 @@ export default function Home() {
         throw new Error(message || `Audit status request failed (${response.status})`);
       }
 
-      const nextJob = (await response.json()) as AuditState;
+      const nextJob = normalizeAuditState((await response.json()) as AuditState);
       setJob(nextJob);
       if (nextJob.status === "waiting" || nextJob.status === "active") {
         pollTimer.current = setTimeout(() => void pollJob(jobId), 500);
@@ -637,9 +655,47 @@ export default function Home() {
     eventSource.current = source;
     source.onmessage = (event) => {
       try {
-        const nextJob = JSON.parse(event.data) as AuditState;
+        const nextJob = normalizeAuditState(JSON.parse(event.data) as AuditState);
+        if (nextJob.status === "completed") {
+          source.close();
+          if (eventSource.current === source) eventSource.current = null;
+          void (async () => {
+            try {
+              const response = await fetch(
+                `${apiBase}/api/audit/${encodeURIComponent(jobId)}`,
+                { cache: "no-store" },
+              );
+              if (!response.ok) {
+                throw new Error(`Final audit result request failed (${response.status})`);
+              }
+              const finalJob = normalizeAuditState(
+                (await response.json()) as AuditState,
+              );
+              setJob(
+                normalizeAuditState({
+                  ...nextJob,
+                  ...finalJob,
+                  rust: finalJob.rust ?? nextJob.rust,
+                  ai: finalJob.ai ?? nextJob.ai,
+                  benchmark: finalJob.benchmark ?? nextJob.benchmark,
+                }),
+              );
+            } catch (cause) {
+              setJob(nextJob);
+              setError(
+                cause instanceof Error
+                  ? cause.message
+                  : "Could not load the completed audit result.",
+              );
+            } finally {
+              setIsSubmitting(false);
+            }
+          })();
+          return;
+        }
+
         setJob(nextJob);
-        if (nextJob.status === "completed" || nextJob.status === "failed") {
+        if (nextJob.status === "failed") {
           source.close();
           if (eventSource.current === source) eventSource.current = null;
           setIsSubmitting(false);
@@ -732,7 +788,7 @@ export default function Home() {
         throw new Error(body?.error ?? `Audit request failed (${response.status})`);
       }
       const { jobId } = (await response.json()) as { jobId?: string };
-      if (!jobId) throw new Error("The API did not return a BullMQ job ID.");
+      if (!jobId) throw new Error("The API did not return an audit job ID.");
       setJob({ jobId, status: "waiting" });
       setIsSubmitting(false);
       streamJob(jobId);
@@ -746,9 +802,9 @@ export default function Home() {
     const config = JSON.stringify(
       {
         mcpServers: {
-          polypulse: {
-            command: "node",
-            args: ["apps/mcp-server/dist/index.js"],
+          "polypulse-ai": {
+            command: "npx",
+            args: ["-y", "polypulse-mcp"],
           },
         },
       },
@@ -1257,7 +1313,7 @@ export default function Home() {
               <div className="mb-4 flex items-start justify-between">
                 <div>
                   <h2 id="mcp-title" className="text-sm font-semibold text-zinc-100">Connect your IDE</h2>
-                  <p className="mt-1 text-xs text-zinc-500">Add this MCP server configuration from the monorepo root.</p>
+                  <p className="mt-1 text-xs text-zinc-500">Run the published MCP server without installing Rust or cloning the repo.</p>
                 </div>
                 <button aria-label="Close" onClick={() => setMcpOpen(false)} className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"><X size={16} /></button>
               </div>
@@ -1269,20 +1325,34 @@ export default function Home() {
               <pre className="mono overflow-x-auto rounded-md border border-zinc-800 bg-black/40 p-4 text-xs leading-5 text-emerald-100">
 {`{
   "mcpServers": {
-    "polypulse": {
-      "command": "node",
-      "args": ["apps/mcp-server/dist/index.js"]
+    "polypulse-ai": {
+      "command": "npx",
+      "args": ["-y", "polypulse-mcp"]
     }
   }
 }`}
               </pre>
               <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-                <span className="text-[11px] text-zinc-600">Build with <span className="mono">npm run build --prefix apps/mcp-server</span></span>
+                <span className="text-[11px] text-zinc-600">No Rust or repo clone required</span>
                 <button onClick={() => void copyMcpConfig()} className="inline-flex h-8 items-center gap-2 rounded-md bg-emerald-400 px-3 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-300">
                   {mcpCopied ? <Check size={12} /> : <Copy size={12} />}
                   {mcpCopied ? "Copied" : "Copy mcp.json"}
                 </button>
               </div>
+              <details className="mt-4 border-t border-zinc-800 pt-3">
+                <summary className="cursor-pointer text-[11px] text-zinc-400">From Source</summary>
+                <pre className="mono mt-2 overflow-x-auto rounded-md border border-zinc-800 bg-black/40 p-3 text-[10px] leading-4 text-zinc-400">
+{`{
+  "mcpServers": {
+    "polypulse-ai": {
+      "command": "node",
+      "args": ["apps/mcp-server/dist/index.js"],
+      "env": { "POLYPULSE_REPO_ROOT": "C:/path/to/polypulse-ai" }
+    }
+  }
+}`}
+                </pre>
+              </details>
             </section>
           </div>
         )}
