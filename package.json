@@ -1,0 +1,25 @@
+{
+  "name": "polypulse-ai",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build:rust": "node scripts/cargo.mjs build --release",
+    "test:rust": "node scripts/cargo.mjs test",
+    "fmt:rust": "node scripts/cargo.mjs fmt --check",
+    "clippy:rust": "node scripts/cargo.mjs clippy -- -D warnings",
+    "build:api": "npm run build --prefix apps/api-gateway",
+    "build:mcp": "npm run build --prefix apps/mcp-server",
+    "build:web": "npm run build --prefix apps/web",
+    "build:all": "npm run build:rust && npm run build:api && npm run build:mcp && npm run build:web",
+    "release": "semantic-release"
+  },
+  "devDependencies": {
+    "@semantic-release/changelog": "^6.0.3",
+    "@semantic-release/commit-analyzer": "^13.0.1",
+    "@semantic-release/git": "^10.0.1",
+    "@semantic-release/github": "^11.0.1",
+    "@semantic-release/release-notes-generator": "^14.0.3",
+    "conventional-changelog-conventionalcommits": "^8.0.0",
+    "semantic-release": "^24.2.3"
+  }
+}

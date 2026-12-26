@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build-binaries:
+    name: Build Rust analyzer (${{ matrix.artifact }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: linux-x86_64
+            binary: rust-analyzer
+          - os: windows-latest
+            artifact: windows-x86_64
+            binary: rust-analyzer.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --manifest-path apps/rust-analyzer/Cargo.toml --release
+      - name: Prepare release asset
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          cp "apps/rust-analyzer/target/release/${{ matrix.binary }}" "release-artifacts/rust-analyzer-${{ matrix.artifact }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-analyzer-${{ matrix.artifact }}
+          path: release-artifacts/*
+          if-no-files-found: error
+          retention-days: 7
+
+  semantic-release:
+    name: Semantic version and publish
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rust-analyzer-*
+          path: release-artifacts
+          merge-multiple: true
+      - name: Inspect release assets
+        run: ls -lh release-artifacts
+      - name: Publish semantic release
+        run: npm run release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
