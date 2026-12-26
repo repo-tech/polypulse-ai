@@ -2,7 +2,7 @@
 
 ![Rust tests: 17/17 passing](https://img.shields.io/badge/Rust_Tests-17%2F17_Passing-brightgreen)
 ![API tests: 10/10 passing](https://img.shields.io/badge/API_Tests-10%2F10_Passing-brightgreen)
-![Release: v1.0.1](https://img.shields.io/badge/Release-v1.0.1-blue)
+![Release: v1.0.2](https://img.shields.io/badge/Release-v1.0.2-blue)
 
 PolyPulse AI is a polyglot code-audit platform that combines a fast Rust static pre-filter, BullMQ job orchestration, optional structured LLM review, and a local IDE MCP server. The monorepo includes a Next.js dashboard, Express API gateway, Redis queue, OpenTelemetry export, and production Docker Compose/Nginx setup.
 
@@ -84,7 +84,7 @@ The analyzer uses language-aware source slicing and heuristic static rules; it i
 ### Requirements
 
 - Node.js 20 or later and stable Rust/Cargo.
-- Redis for the BullMQ queue.
+- Redis for a durable, distributed BullMQ queue (optional; the API falls back to an in-memory queue when Redis is unavailable).
 - Docker Engine and Docker Compose v2 for the full infrastructure stack.
 
 ### Start infrastructure
@@ -109,6 +109,8 @@ npm test --prefix apps/api-gateway
 
 Copy `apps/api-gateway/.env.example` to `.env` in that app directory and set Redis connection values as needed. Start the API (`npm run dev --prefix apps/api-gateway`) and dashboard (`npm run dev --prefix apps/web`). The dashboard is served at `http://localhost:3000`.
 
+The API checks Redis on startup and before enqueueing. `/health` reports `queueMode` as `redis-bullmq` or `in-memory-fallback`. In-memory mode keeps audits working without Redis, but its jobs are process-local and are not durable or shared across API instances.
+
 Configure `OPENAI_API_KEY` on the gateway for server-side live reviews, or use the dashboard's **AI Provider** settings for per-user BYOK. Without a provider key, semantic reviews use mock mode; deterministic-only findings do not call an LLM.
 
 ## Audit inputs and progress
@@ -117,6 +119,7 @@ Configure `OPENAI_API_KEY` on the gateway for server-side live reviews, or use t
 - `POST /api/audit/github-pr` accepts a public or token-authorized GitHub pull request URL and fetches its `.diff`.
 - `GET /api/audit/:jobId` returns a status snapshot.
 - `GET /api/audit/:jobId/stream` sends progress snapshots as SSE events.
+- `GET /health` reports the active queue mode and Redis connection status.
 
 The web dashboard uses `EventSource` and falls back to status requests when streaming is unavailable. Request and diff input is limited to 1 MB; GitHub PR audits are capped at 100 supported source files.
 
@@ -126,14 +129,31 @@ Provider credentials configured in the browser are stored in that browser's `loc
 
 ## Local IDE MCP server
 
-Build the standalone stdio server with `npm run build --prefix apps/mcp-server`. Configure Cursor, Windsurf, or Claude Code with the compiled MCP server and the repository's Rust analyzer path:
+Configure Cursor, Windsurf, or Claude Code with the published MCP package. `npx` downloads the MCP server and platform-specific Rust analyzer; a repository clone and local Rust installation are not required:
+
+```json
+{
+  "mcpServers": {
+    "polypulse-ai": {
+      "command": "npx",
+      "args": ["-y", "polypulse-mcp"]
+    }
+  }
+}
+```
+
+The server exposes `polypulse_audit_local_diff` for `git diff HEAD` and `polypulse_scan_file` for a supported file in the current working directory. Set `POLYPULSE_REPO_ROOT` to scan another repository.
+
+### From Source
+
+For monorepo development, build Rust and the MCP server with `npm run build:rust` and `npm run build --prefix apps/mcp-server`, then use this optional configuration:
 
 ```json
 {
   "mcpServers": {
     "polypulse-ai": {
       "command": "node",
-      "args": ["C:/path/to/polypulse-ai/apps/mcp-server/dist/index.js"],
+      "args": ["apps/mcp-server/dist/index.js"],
       "env": {
         "POLYPULSE_REPO_ROOT": "C:/path/to/polypulse-ai",
         "RUST_ANALYZER_PATH": "C:/path/to/polypulse-ai/apps/rust-analyzer/target/release/rust-analyzer.exe"
@@ -143,15 +163,13 @@ Build the standalone stdio server with `npm run build --prefix apps/mcp-server`.
 }
 ```
 
-The server exposes `polypulse_audit_local_diff` for `git diff HEAD` and `polypulse_scan_file` for a supported file within the configured repository. On Linux, set `RUST_ANALYZER_PATH` to the release binary without the `.exe` suffix.
-
 ## Production deployment
 
 The production Compose file builds multi-stage API and web images and places Nginx in front of them. The API image includes the Linux Rust analyzer. Use an ALB with TLS for public AWS EC2 deployments; keep Redis and PostgreSQL unexposed and Jaeger bound to loopback. See [docs/architecture.md](docs/architecture.md) and [.env.production.example](.env.production.example).
 
 ## Release and verification
 
-Versioned package manifests are set to `1.0.0`. CI runs Rust formatting, Clippy, tests, release build, changed-file dogfooding, and API/MCP/web builds. The release workflow builds Linux and Windows Rust binaries and publishes Conventional Commit releases.
+Versioned package manifests are set to `1.0.2`. CI runs Rust formatting, Clippy, tests, release build, changed-file dogfooding, and API/MCP/web builds. The release workflow builds Linux and Windows Rust binaries and publishes Conventional Commit releases.
 
 ```powershell
 npm run fmt:rust
