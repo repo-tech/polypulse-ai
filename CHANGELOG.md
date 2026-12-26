@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.1] - 2026-12-26
+
+### Security
+
+- Ran non-forced `npm audit fix` across the root and app workspaces. The remaining high/critical advisories require major upgrades (including semantic-release 25, AI SDK 7, Zod 4, and Next.js 16), so those upgrades are deferred to avoid breaking the 1.x dependency lines.
+- At release preparation, npm reported root 1 critical/19 high, API 11 high, MCP 1 high, and web 1 high advisories. These are disclosed, not represented as fixed by this release.
+
+### Documentation
+
+- Add contributor guidance, a security policy, and a project code of conduct.
+- Add the README Mermaid architecture overview and dashboard preview placeholder.
+
 ## [1.0.0] - 2026-12-26
 
 Initial public release of PolyPulse AI.
