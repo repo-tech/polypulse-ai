@@ -5,17 +5,38 @@ import cors from "cors";
 import {
   AUDIT_QUEUE_NAME,
   auditQueue,
+  auditQueueEvents,
   auditWorker,
+  ephemeralAiConfigs,
   producerRedisConnection,
+  queueEventsRedisConnection,
   workerRedisConnection,
+  type AiProvider,
+  type AiRequestConfig,
   type AuditInput,
 } from "./queue/auditQueue.js";
+import type { Job } from "bullmq";
+import { dominantLanguage, parseGitHubDiff } from "./services/githubDiff.js";
 import { startTelemetry, shutdownTelemetry } from "./telemetry.js";
 
 await startTelemetry();
 
 const app = express();
 const AUDIT_ENQUEUE_TIMEOUT_MS = 2_000;
+const MAX_AUDIT_INPUT_BYTES = 1_000_000;
+const MAX_PR_FILES = 100;
+const aiModels: Record<AiProvider, string[]> = {
+  openai: ["gpt-4o-mini"],
+  groq: ["llama-3.3-70b-versatile"],
+  openrouter: ["meta-llama/llama-3.3-70b-instruct:free"],
+  ollama: ["qwen2.5-coder:7b"],
+};
+const defaultAiModels: Record<AiProvider, string> = {
+  openai: "gpt-4o-mini",
+  groq: "llama-3.3-70b-versatile",
+  openrouter: "meta-llama/llama-3.3-70b-instruct:free",
+  ollama: "qwen2.5-coder:7b",
+};
 
 class AuditEnqueueTimeoutError extends Error {
   constructor() {
@@ -23,6 +44,51 @@ class AuditEnqueueTimeoutError extends Error {
     this.name = "AuditEnqueueTimeoutError";
   }
 }
+
+function parseAiRequestConfig(
+  body: Record<string, unknown>,
+): { config?: AiRequestConfig; error?: string } {
+  const hasConfig = ["apiKey", "provider", "model"].some((key) =>
+    Object.hasOwn(body, key),
+  );
+  if (!hasConfig) return {};
+
+  const rawProvider = body.provider ?? "openai";
+  if (
+    typeof rawProvider !== "string" ||
+    !["openai", "groq", "openrouter", "ollama"].includes(rawProvider)
+  ) {
+    return { error: "provider must be openai, groq, openrouter, or ollama" };
+  }
+  const provider = rawProvider as AiProvider;
+  const model = body.model ?? defaultAiModels[provider];
+  if (typeof model !== "string" || !aiModels[provider].includes(model)) {
+    return { error: `model is not supported for the ${provider} provider` };
+  }
+  if (body.apiKey !== undefined && typeof body.apiKey !== "string") {
+    return { error: "apiKey must be a string" };
+  }
+  const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+  if (apiKey.length > 512 || /[\r\n]/.test(apiKey)) {
+    return { error: "apiKey must be 512 characters or fewer and contain no line breaks" };
+  }
+  if (
+    !apiKey &&
+    provider !== "ollama" &&
+    !(provider === "openai" && process.env.OPENAI_API_KEY)
+  ) {
+    return { error: `An API key is required for the ${provider} provider` };
+  }
+
+  return {
+    config: {
+      provider,
+      model,
+      ...(apiKey ? { apiKey } : {}),
+    },
+  };
+}
+
 app.use(cors({ origin: ["http://localhost:3000"] }));
 app.use("/api/webhooks/github", express.raw({ type: "application/json", limit: "2mb" }));
 app.use(express.json({ limit: "2mb" }));
@@ -38,21 +104,66 @@ app.get("/health", (_request, response) => {
       status: producerRedisConnection.status,
       ready: redisReady,
     },
+    ai: {
+      mode: process.env.OPENAI_API_KEY ? "live" : "mock",
+      provider: process.env.OPENAI_API_KEY ? "openai" : null,
+      model: process.env.OPENAI_API_KEY
+        ? process.env.OPENAI_MODEL ?? "gpt-4o-mini"
+        : null,
+    },
   });
 });
 
+async function enqueueAudit(
+  input: AuditInput,
+  response: Response,
+  aiConfig?: AiRequestConfig,
+): Promise<void> {
+  if (Buffer.byteLength(input.code, "utf8") > MAX_AUDIT_INPUT_BYTES) {
+    response.status(413).json({ error: "code or diff exceeds 1 MB limit" });
+    return;
+  }
+  const jobId = crypto.randomUUID();
+  if (aiConfig) ephemeralAiConfigs.set(jobId, aiConfig);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const job = await Promise.race([
+      auditQueue.add("audit", input, { jobId }),
+      new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(
+          () => reject(new AuditEnqueueTimeoutError()),
+          AUDIT_ENQUEUE_TIMEOUT_MS,
+        );
+      }),
+    ]);
+    response.status(202).json({ jobId: job.id });
+  } catch (error) {
+    ephemeralAiConfigs.delete(jobId);
+    if (error instanceof AuditEnqueueTimeoutError) {
+      response.status(503).json({
+        error: error.message,
+        retryable: true,
+      });
+      return;
+    }
+    console.error("Failed to enqueue audit job:", error);
+    response.status(503).json({ error: "Audit queue is unavailable" });
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
 app.post("/api/audit", async (request: Request, response: Response) => {
-  const body = request.body as Partial<AuditInput>;
+  const body = request.body as Partial<AuditInput> & Record<string, unknown>;
   if (typeof body.code !== "string" || body.code.length === 0) {
     response.status(400).json({ error: "code is required" });
     return;
   }
-
-  if (body.code.length > 1_000_000) {
-    response.status(413).json({ error: "code exceeds 1 MB limit" });
+  const aiRequest = parseAiRequestConfig(body);
+  if (aiRequest.error) {
+    response.status(400).json({ error: aiRequest.error });
     return;
   }
-
   if (producerRedisConnection.status !== "ready") {
     response.status(503).json({
       error: `Redis is ${producerRedisConnection.status}; cannot enqueue an audit job`,
@@ -64,34 +175,135 @@ app.post("/api/audit", async (request: Request, response: Response) => {
     return;
   }
 
-  const input: AuditInput = {
-    code: body.code,
-    language: typeof body.language === "string" ? body.language : "text",
-    fileName: typeof body.fileName === "string" ? body.fileName : "untitled.txt",
-    source: "manual",
-  };
+  await enqueueAudit(
+    {
+      code: body.code,
+      language: typeof body.language === "string" ? body.language : "text",
+      fileName: typeof body.fileName === "string" ? body.fileName : "untitled.txt",
+      source: "manual",
+    },
+    response,
+    aiRequest.config,
+  );
+});
 
-  let timeout: ReturnType<typeof setTimeout> | undefined;
+app.post("/api/audit/github-pr", async (request: Request, response: Response) => {
+  const body = request.body as Record<string, unknown>;
+  const { prUrl, githubToken } = body as {
+    prUrl?: unknown;
+    githubToken?: unknown;
+  };
+  const aiRequest = parseAiRequestConfig(body);
+  if (aiRequest.error) {
+    response.status(400).json({ error: aiRequest.error });
+    return;
+  }
+  if (typeof prUrl !== "string") {
+    response.status(400).json({ error: "prUrl must be a GitHub pull request URL" });
+    return;
+  }
+  if (githubToken !== undefined && typeof githubToken !== "string") {
+    response.status(400).json({ error: "githubToken must be a string" });
+    return;
+  }
+
+  let parsedUrl: URL;
   try {
-    const job = await Promise.race([
-      auditQueue.add("audit", input),
-      new Promise<never>((_resolve, reject) => {
-        timeout = setTimeout(
-          () => reject(new AuditEnqueueTimeoutError()),
-          AUDIT_ENQUEUE_TIMEOUT_MS,
-        );
-      }),
-    ]);
-    response.status(202).json({ jobId: job.id });
-  } catch (error) {
-    if (error instanceof AuditEnqueueTimeoutError) {
-      response.status(504).json({ error: "Audit queue did not respond within 2 seconds" });
+    parsedUrl = new URL(prUrl);
+  } catch {
+    response.status(400).json({ error: "Invalid GitHub pull request URL" });
+    return;
+  }
+  const match = /^\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/.exec(parsedUrl.pathname);
+  if (
+    parsedUrl.protocol !== "https:" ||
+    parsedUrl.hostname !== "github.com" ||
+    !match
+  ) {
+    response.status(400).json({
+      error: "prUrl must match https://github.com/{owner}/{repo}/pull/{number}",
+    });
+    return;
+  }
+  if (producerRedisConnection.status !== "ready") {
+    response.status(503).json({
+      error: `Redis is ${producerRedisConnection.status}; cannot enqueue an audit job`,
+    });
+    return;
+  }
+
+  const [, owner, repository, pullNumber] = match;
+  if (!owner || !repository || !pullNumber) {
+    response.status(400).json({ error: "Invalid GitHub pull request URL" });
+    return;
+  }
+  const diffUrl = `https://github.com/${owner}/${repository}/pull/${pullNumber}.diff`;
+  try {
+    const headers: Record<string, string> = {
+      Accept: "application/vnd.github.v3.diff",
+      "User-Agent": "PolyPulse-AI-Code-Auditor",
+    };
+    if (typeof githubToken === "string" && githubToken.length > 0) {
+      headers.Authorization = `Bearer ${githubToken}`;
+    }
+
+    const diffResponse = await fetch(diffUrl, {
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!diffResponse.ok) {
+      response.status(diffResponse.status === 404 ? 404 : 502).json({
+        error: `GitHub returned ${diffResponse.status} while fetching the PR diff`,
+      });
       return;
     }
-    console.error("Failed to enqueue audit job:", error);
-    response.status(503).json({ error: "Audit queue is unavailable" });
-  } finally {
-    if (timeout) clearTimeout(timeout);
+
+    const diff = await diffResponse.text();
+    if (!diff.trim()) {
+      response.status(422).json({ error: "GitHub returned an empty pull request diff" });
+      return;
+    }
+    if (Buffer.byteLength(diff, "utf8") > MAX_AUDIT_INPUT_BYTES) {
+      response.status(413).json({ error: "Pull request diff exceeds 1 MB limit" });
+      return;
+    }
+
+    const files = parseGitHubDiff(diff);
+    if (files.length > MAX_PR_FILES) {
+      response.status(413).json({
+        error: `Pull request diff contains more than ${MAX_PR_FILES} supported source files`,
+      });
+      return;
+    }
+    const language = dominantLanguage(files);
+    const primaryFile = files.find((file) => file.language === language);
+    if (!language || !primaryFile) {
+      response.status(422).json({
+        error: "Pull request diff contains no supported source files",
+      });
+      return;
+    }
+
+    await enqueueAudit(
+      {
+        code: diff,
+        files,
+        language,
+        fileName: primaryFile.fileName,
+        source: "github",
+        prUrl: parsedUrl.toString(),
+      },
+      response,
+      aiRequest.config,
+    );
+  } catch (error) {
+    console.error("Failed to fetch GitHub PR diff:", error);
+    response.status(502).json({
+      error:
+        error instanceof Error && error.name === "TimeoutError"
+          ? "Timed out while fetching GitHub PR diff"
+          : "Unable to fetch GitHub PR diff",
+    });
   }
 });
 
@@ -107,13 +319,17 @@ app.get("/api/audit/:jobId", async (request: Request, response: Response) => {
     return;
   }
 
+  response.json(await auditJobSnapshot(job));
+});
+
+async function auditJobSnapshot(job: Job<AuditInput>) {
   const state = await job.getState();
   const status =
     state === "delayed" || state === "waiting" || state === "waiting-children"
       ? "waiting"
       : state;
 
-  response.json({
+  return {
     jobId: job.id,
     status,
     progress: job.progress,
@@ -121,7 +337,87 @@ app.get("/api/audit/:jobId", async (request: Request, response: Response) => {
     failedReason: job.failedReason,
     rust: status === "completed" ? job.returnvalue?.rust : undefined,
     ai: status === "completed" ? job.returnvalue?.ai : undefined,
+    benchmark: status === "completed" ? job.returnvalue?.benchmark : undefined,
+  };
+}
+
+app.get("/api/audit/:jobId/stream", async (request: Request, response: Response) => {
+  const rawJobId = request.params.jobId;
+  if (typeof rawJobId !== "string") {
+    response.status(400).json({ error: "jobId is required" });
+    return;
+  }
+  const initialJob = await auditQueue.getJob(rawJobId);
+  if (!initialJob) {
+    response.status(404).json({ error: "job not found" });
+    return;
+  }
+
+  response.status(200).set({
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
   });
+  response.flushHeaders();
+
+  let closed = false;
+  const cleanup = () => {
+    clearInterval(heartbeat);
+    auditQueueEvents.off("waiting", onJobEvent);
+    auditQueueEvents.off("active", onJobEvent);
+    auditQueueEvents.off("progress", onJobEvent);
+    auditQueueEvents.off("completed", onJobEvent);
+    auditQueueEvents.off("failed", onJobEvent);
+  };
+  const finish = () => {
+    if (closed) return;
+    closed = true;
+    cleanup();
+    response.end();
+  };
+  const sendSnapshot = async () => {
+    if (closed) return;
+    const job = await auditQueue.getJob(rawJobId);
+    if (closed) return;
+    if (!job) {
+      response.write(`data: ${JSON.stringify({ jobId: rawJobId, status: "failed", failedReason: "job not found" })}\n\n`);
+      finish();
+      return;
+    }
+    const snapshot = await auditJobSnapshot(job);
+    if (closed) return;
+    response.write(`data: ${JSON.stringify(snapshot)}\n\n`);
+    if (snapshot.status === "completed" || snapshot.status === "failed") finish();
+  };
+  const onJobEvent = ({ jobId }: { jobId: string }) => {
+    if (jobId !== rawJobId || closed) return;
+    void sendSnapshot().catch((error: unknown) => {
+      console.error("Failed to stream audit progress:", error);
+      finish();
+    });
+  };
+  const onClose = () => {
+    closed = true;
+    cleanup();
+  };
+  const heartbeat = setInterval(() => {
+    if (!closed) response.write(": keep-alive\n\n");
+  }, 15_000);
+
+  auditQueueEvents.on("waiting", onJobEvent);
+  auditQueueEvents.on("active", onJobEvent);
+  auditQueueEvents.on("progress", onJobEvent);
+  auditQueueEvents.on("completed", onJobEvent);
+  auditQueueEvents.on("failed", onJobEvent);
+  response.on("close", onClose);
+  response.write(": connected\n\n");
+  try {
+    await sendSnapshot();
+  } catch (error) {
+    console.error("Failed to initialize audit progress stream:", error);
+    finish();
+  }
 });
 
 function verifyGithubSignature(payload: Buffer, signature: string | undefined): boolean {
@@ -196,6 +492,10 @@ app.use(
 );
 
 const port = Number(process.env.PORT ?? "4000");
+auditQueueEvents.on("error", (error) => {
+  console.error("BullMQ audit progress events error:", error);
+});
+await auditQueueEvents.waitUntilReady();
 const server = app.listen(port, "0.0.0.0", () => {
   console.log(`PolyPulse API listening on http://0.0.0.0:${port}`);
 });
@@ -204,10 +504,12 @@ async function shutdown(signal: string): Promise<void> {
   console.log(`Received ${signal}; shutting down`);
   server.close();
   await auditWorker.close();
+  await auditQueueEvents.close();
   await auditQueue.close();
   await Promise.all([
     producerRedisConnection.quit(),
     workerRedisConnection.quit(),
+    queueEventsRedisConnection.quit(),
   ]);
   await shutdownTelemetry();
   process.exit(0);

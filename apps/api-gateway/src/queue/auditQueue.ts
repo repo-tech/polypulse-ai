@@ -1,11 +1,22 @@
 import "dotenv/config";
-import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
-import { Worker, Queue } from "bullmq";
+import { Queue, QueueEvents, Worker } from "bullmq";
 import { Redis } from "ioredis";
-import { generateText } from "ai";
-import { openai } from "@ai-sdk/openai";
-import { tracer, startTelemetry, shutdownTelemetry } from "../telemetry.js";
+import { generateObject, jsonSchema } from "ai";
+import { createOpenAI } from "@ai-sdk/openai";
+import { tracer } from "../telemetry.js";
+import { runChildProcess } from "../services/childProcess.js";
+import {
+  COMPACT_REVIEW_SYSTEM_PROMPT,
+  benchmarkTokens,
+  buildCompactReviewPrompt,
+  type TokenBenchmark,
+} from "../services/tokenBenchmark.js";
+import {
+  buildTargetedStaticFix,
+  staticFixSuggestion,
+} from "../services/staticFix.js";
 
 export const AUDIT_QUEUE_NAME = "pr-audit-queue";
 
@@ -13,7 +24,23 @@ export interface AuditInput {
   code: string;
   language: string;
   fileName: string;
+  files?: AuditFileInput[];
   source?: "manual" | "github";
+  prUrl?: string;
+}
+
+export type AiProvider = "openai" | "groq" | "openrouter" | "ollama";
+
+export interface AiRequestConfig {
+  provider: AiProvider;
+  model: string;
+  apiKey?: string;
+}
+
+export interface AuditFileInput {
+  code: string;
+  language: string;
+  fileName: string;
 }
 
 export interface RustFinding {
@@ -23,6 +50,7 @@ export interface RustFinding {
   line: number;
   column: number;
   snippet: string;
+  fileName?: string;
 }
 
 export interface RustReport {
@@ -30,6 +58,11 @@ export interface RustReport {
   complexityScore: number;
   executionTimeMs: number;
   linesAnalyzed: number;
+  language: string;
+  fileName: string;
+  fileNames?: string[];
+  optimizedContext: string;
+  requiresLlm: boolean;
 }
 
 export interface AiReview {
@@ -38,39 +71,94 @@ export interface AiReview {
     severity: "low" | "medium" | "high" | "critical";
     title: string;
     detail: string;
+    line?: number;
+    column?: number;
+    rule?: string;
+    fileName?: string;
     autoFix?: string;
   }>;
   autoFix: string;
+  suggestedAutoFix?: string;
   mock: boolean;
   tokensSaved?: number;
   llmReviewDurationMs: number;
+  staticOnly?: boolean;
 }
 
 export interface AuditJobResult {
   rust: RustReport;
   ai: AiReview;
+  benchmark: TokenBenchmark;
   completedAt: string;
 }
+
+interface StructuredAiReview {
+  summary: string;
+  findings: Array<{
+    severity: "low" | "medium" | "high" | "critical";
+    title: string;
+    detail: string;
+    fileName: string;
+    line: number;
+    column: number;
+    autoFix?: string;
+  }>;
+  suggestedAutoFix: string;
+}
+
+const AI_REVIEW_SCHEMA = jsonSchema<StructuredAiReview>({
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    summary: { type: "string" },
+    findings: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          severity: { type: "string", enum: ["low", "medium", "high", "critical"] },
+          title: { type: "string" },
+          detail: { type: "string" },
+          fileName: { type: "string" },
+          line: { type: "integer", minimum: 1 },
+          column: { type: "integer", minimum: 1 },
+          autoFix: { type: "string" },
+        },
+        required: ["severity", "title", "detail", "fileName", "line", "column"],
+      },
+    },
+    suggestedAutoFix: { type: "string" },
+  },
+  required: ["summary", "findings", "suggestedAutoFix"],
+});
+
+const providerBaseUrls: Record<AiProvider, string | undefined> = {
+  openai: undefined,
+  groq: "https://api.groq.com/openai/v1",
+  openrouter: "https://openrouter.ai/api/v1",
+  ollama: process.env.OLLAMA_BASE_URL ?? "http://127.0.0.1:11434/v1",
+};
 
 const redisHost = process.env.REDIS_HOST ?? "127.0.0.1";
 const redisPort = Number(process.env.REDIS_PORT ?? "6379");
 const redisPassword = process.env.REDIS_PASSWORD || undefined;
 
-export const producerRedisConnection = new Redis({
-  host: redisHost,
-  port: redisPort,
-  password: redisPassword,
-  maxRetriesPerRequest: 1,
-  enableReadyCheck: false,
-});
+function createQueueRedisConnection(maxRetriesPerRequest: number | null): Redis {
+  return new Redis({
+    host: redisHost,
+    port: redisPort,
+    password: redisPassword,
+    maxRetriesPerRequest,
+    connectTimeout: maxRetriesPerRequest === null ? undefined : 1_000,
+    retryStrategy: maxRetriesPerRequest === null ? undefined : () => null,
+    enableReadyCheck: false,
+  });
+}
 
-export const workerRedisConnection = new Redis({
-  host: redisHost,
-  port: redisPort,
-  password: redisPassword,
-  maxRetriesPerRequest: null,
-  enableReadyCheck: false,
-});
+export const producerRedisConnection = createQueueRedisConnection(1);
+export const workerRedisConnection = createQueueRedisConnection(null);
+export const queueEventsRedisConnection = createQueueRedisConnection(null);
 
 export const auditQueue = new Queue<AuditInput>(AUDIT_QUEUE_NAME, {
   connection: producerRedisConnection,
@@ -82,6 +170,12 @@ export const auditQueue = new Queue<AuditInput>(AUDIT_QUEUE_NAME, {
   },
 });
 
+export const auditQueueEvents = new QueueEvents(AUDIT_QUEUE_NAME, {
+  connection: queueEventsRedisConnection,
+});
+
+export const ephemeralAiConfigs = new Map<string, AiRequestConfig>();
+
 function monorepoRoot(): string {
   const cwd = process.cwd();
   return path.basename(cwd) === "api-gateway"
@@ -89,22 +183,45 @@ function monorepoRoot(): string {
     : cwd;
 }
 
+function toWslPath(windowsPath: string): string {
+  const match = /^([A-Za-z]):[\\/](.*)$/.exec(windowsPath);
+  if (!match) {
+    if (windowsPath.startsWith("/")) return windowsPath;
+    throw new Error(`Cannot convert Rust analyzer path to WSL: ${windowsPath}`);
+  }
+  return `/mnt/${match[1]!.toLowerCase()}/${match[2]!.replace(/\\/g, "/")}`;
+}
+
 function resolveRustCommand(): { command: string; args: string[]; cwd: string } {
   const root = monorepoRoot();
   const configured = process.env.RUST_ANALYZER_PATH?.trim();
 
   if (process.platform === "win32") {
-    const windowsBinary =
-      configured && path.isAbsolute(configured)
+    const defaultWindowsBinary = path.resolve(
+      root,
+      "apps/rust-analyzer/target/release/rust-analyzer.exe",
+    );
+    const configuredWindowsBinary = configured
+      ? path.isAbsolute(configured)
         ? configured
-        : path.resolve(root, configured || "apps/rust-analyzer/target/release/rust-analyzer");
-    const driveMatch = /^([A-Za-z]):[\\/](.*)$/.exec(windowsBinary);
-    if (!driveMatch) {
-      throw new Error(`Cannot convert Windows Rust binary path to WSL: ${windowsBinary}`);
+        : path.resolve(root, configured)
+      : undefined;
+    const nativeCandidates = [
+      ...(configuredWindowsBinary?.toLowerCase().endsWith(".exe")
+        ? [configuredWindowsBinary]
+        : []),
+      defaultWindowsBinary,
+    ];
+    const nativeBinary = nativeCandidates.find((candidate) => existsSync(candidate));
+    if (nativeBinary) {
+      return { command: nativeBinary, args: [], cwd: root };
     }
-    const linuxBinary =
-      `/mnt/${driveMatch[1]!.toLowerCase()}/${driveMatch[2]!.replace(/\\/g, "/")}`;
-    return { command: "wsl", args: [linuxBinary], cwd: root };
+
+    const fallbackBinary =
+      configuredWindowsBinary && !configuredWindowsBinary.toLowerCase().endsWith(".exe")
+        ? configuredWindowsBinary
+        : path.resolve(root, "apps/rust-analyzer/target/release/rust-analyzer");
+    return { command: "wsl", args: [toWslPath(fallbackBinary)], cwd: root };
   }
 
   const binary =
@@ -113,53 +230,32 @@ function resolveRustCommand(): { command: string; args: string[]; cwd: string } 
   return { command: binary, args: [], cwd: root };
 }
 
-export async function runRustAnalyzer(code: string): Promise<RustReport> {
+export async function runRustAnalyzer(input: AuditInput): Promise<RustReport> {
   const resolver = resolveRustCommand();
 
   return tracer.startActiveSpan("rust_scan_duration", async (span) => {
     const started = Date.now();
     try {
-      return await new Promise<RustReport>((resolve, reject) => {
-        const child = spawn(resolver.command, resolver.args, {
-          cwd: resolver.cwd,
-          stdio: ["pipe", "pipe", "pipe"],
-          windowsHide: true,
-        });
-
-        let stdout = "";
-        let stderr = "";
-        child.stdout.setEncoding("utf8");
-        child.stderr.setEncoding("utf8");
-        child.stdout.on("data", (chunk: string) => {
-          stdout += chunk;
-        });
-        child.stderr.on("data", (chunk: string) => {
-          stderr += chunk;
-        });
-        child.on("error", (error) => reject(error));
-        child.on("close", (exitCode) => {
-          if (exitCode !== 0) {
-            reject(
-              new Error(
-                `Rust analyzer exited with code ${exitCode}: ${stderr || "unknown error"}`,
-              ),
-            );
-            return;
-          }
-
-          try {
-            const report = JSON.parse(stdout) as RustReport;
-            span.setAttribute("rust.findings_count", report.findings.length);
-            span.setAttribute("rust.complexity_score", report.complexityScore);
-            span.setAttribute("rust.reported_duration_ms", report.executionTimeMs);
-            resolve(report);
-          } catch (error) {
-            reject(new Error(`Invalid Rust analyzer JSON: ${String(error)}; ${stdout}`));
-          }
-        });
-
-        child.stdin.end(code, "utf8");
+      const { stdout, stderr } = await runChildProcess({
+        ...resolver,
+        timeoutMs: 3_000,
+        payload: JSON.stringify({
+          code: input.code,
+          language: input.language,
+          fileName: input.fileName,
+        }),
       });
+      try {
+        const report = JSON.parse(stdout) as RustReport;
+        span.setAttribute("rust.findings_count", report.findings.length);
+        span.setAttribute("rust.complexity_score", report.complexityScore);
+        span.setAttribute("rust.reported_duration_ms", report.executionTimeMs);
+        return report;
+      } catch (error) {
+        throw new Error(
+          `Invalid Rust analyzer JSON: ${String(error)}; stderr: ${stderr || "none"}; stdout: ${stdout}`,
+        );
+      }
     } finally {
       span.setAttribute("rust.wall_duration_ms", Date.now() - started);
       span.end();
@@ -167,21 +263,58 @@ export async function runRustAnalyzer(code: string): Promise<RustReport> {
   });
 }
 
+async function runRustForAudit(input: AuditInput): Promise<RustReport> {
+  if (!input.files?.length) return runRustAnalyzer(input);
+
+  const reports: RustReport[] = [];
+  for (let index = 0; index < input.files.length; index += 4) {
+    const batch = input.files.slice(index, index + 4);
+    reports.push(
+      ...(await Promise.all(
+        batch.map((file) => runRustAnalyzer({ ...file, source: input.source })),
+      )),
+    );
+  }
+
+  return {
+    findings: reports.flatMap((report) =>
+      report.findings.map((finding) => ({
+        ...finding,
+        fileName: report.fileName,
+      })),
+    ),
+    complexityScore: reports.reduce((score, report) => score + report.complexityScore, 0),
+    executionTimeMs: reports.reduce((duration, report) => duration + report.executionTimeMs, 0),
+    linesAnalyzed: reports.reduce((lineCount, report) => lineCount + report.linesAnalyzed, 0),
+    language: input.language,
+    fileName: input.fileName,
+    fileNames: reports.map((report) => report.fileName),
+    optimizedContext: reports
+      .filter((report) => report.optimizedContext)
+      .map((report) => report.optimizedContext)
+      .join("\n\n"),
+    requiresLlm: reports.some((report) => report.requiresLlm),
+  };
+}
+
 function mockReview(
   input: AuditInput,
   rust: RustReport,
 ): Omit<AiReview, "llmReviewDurationMs"> {
-  const findings = rust.findings.slice(0, 8).map((finding) => ({
+  const findings: AiReview["findings"] = rust.findings.slice(0, 8).map((finding) => ({
     severity: finding.severity,
     title: finding.message,
-    detail: `${finding.rule} detected at ${finding.line}:${finding.column}.`,
+    detail: `${finding.fileName ?? input.fileName}:${finding.line}:${finding.column} · ${finding.rule}.`,
+    rule: finding.rule,
+    fileName: finding.fileName,
+    autoFix: staticFixSuggestion(finding.rule),
   }));
 
   if (findings.length === 0) {
     findings.push({
       severity: "low",
       title: "No obvious static findings",
-      detail: "Mock review completed; configure OPENAI_API_KEY for deep semantic analysis.",
+      detail: "Mock review completed; configure AI Settings or OPENAI_API_KEY for semantic analysis.",
     });
   }
 
@@ -189,9 +322,8 @@ function mockReview(
     summary: `Mock review for ${input.fileName}: ${rust.findings.length} static finding(s), complexity score ${rust.complexityScore}.`,
     findings,
     autoFix:
-      findings.length === 0
-        ? input.code
-        : "// Review the highlighted finding(s) and apply the suggested fix in your IDE.",
+      buildTargetedStaticFix(rust.findings, input.fileName) ||
+      "No targeted static fixes are available. Configure AI Settings or OPENAI_API_KEY for an AI-generated replacement.",
     mock: true,
     tokensSaved: rust.findings.length * 650,
   };
@@ -200,44 +332,71 @@ function mockReview(
 export async function runAiReview(
   input: AuditInput,
   rust: RustReport,
+  requestConfig?: AiRequestConfig,
 ): Promise<AiReview> {
   return tracer.startActiveSpan("llm_review_duration", async (span) => {
     const started = performance.now();
     try {
-      if (!process.env.OPENAI_API_KEY) {
+      if (!rust.requiresLlm) {
+        return {
+          summary: `Static analysis completed for ${input.fileName}; no semantic LLM review was necessary.`,
+          findings: rust.findings.map((finding) => ({
+            severity: finding.severity,
+            title: finding.message,
+            detail: `${finding.fileName ?? input.fileName}:${finding.line}:${finding.column} · ${finding.rule}.`,
+            rule: finding.rule,
+            fileName: finding.fileName,
+            autoFix: staticFixSuggestion(finding.rule),
+          })),
+          autoFix: buildTargetedStaticFix(rust.findings, input.fileName),
+          mock: false,
+          staticOnly: true,
+          tokensSaved: 0,
+          llmReviewDurationMs: performance.now() - started,
+        };
+      }
+
+      const config =
+        requestConfig ??
+        (process.env.OPENAI_API_KEY
+          ? {
+              provider: "openai" as const,
+              model: process.env.OPENAI_MODEL ?? "gpt-4o-mini",
+              apiKey: process.env.OPENAI_API_KEY,
+            }
+          : undefined);
+      if (!config) {
         return {
           ...mockReview(input, rust),
           llmReviewDurationMs: performance.now() - started,
         };
       }
 
-      const prompt = `Review the following ${input.language} code after a Rust static pre-scan.
-Rust report:
-${JSON.stringify(rust, null, 2)}
+      const apiKey =
+        config.apiKey ??
+        (config.provider === "openai" ? process.env.OPENAI_API_KEY : undefined) ??
+        (config.provider === "ollama" ? "ollama" : undefined);
+      if (!apiKey) {
+        throw new Error(`An API key is required for the ${config.provider} provider.`);
+      }
 
-Code:
-\`\`\`${input.language}
-${input.code}
-\`\`\`
-
-Return only strict JSON with this shape:
-{
-  "summary": "string",
-  "findings": [{"severity":"low|medium|high|critical","title":"string","detail":"string","autoFix":"optional string"}],
-  "autoFix": "complete optimized replacement snippet"
-}`;
-
-      const result = await generateText({
-        model: openai(process.env.OPENAI_MODEL ?? "gpt-4o-mini"),
-        prompt,
+      const provider = createOpenAI({
+        apiKey,
+        baseURL: providerBaseUrls[config.provider],
+      });
+      const result = await generateObject<StructuredAiReview>({
+        model: provider(config.model),
+        schema: AI_REVIEW_SCHEMA,
+        system: COMPACT_REVIEW_SYSTEM_PROMPT,
+        prompt: buildCompactReviewPrompt(rust),
         temperature: 0,
       });
 
       span.setAttribute("llm.usage.total_tokens", result.usage.totalTokens);
 
-      const parsed = JSON.parse(result.text) as Omit<AiReview, "mock">;
       return {
-        ...parsed,
+        ...result.object,
+        autoFix: result.object.suggestedAutoFix,
         mock: false,
         tokensSaved: Math.max(0, rust.findings.length * 650),
         llmReviewDurationMs: performance.now() - started,
@@ -253,19 +412,28 @@ export const auditWorker = new Worker<AuditInput>(
   AUDIT_QUEUE_NAME,
   async (job) => {
     await job.updateProgress({ phase: "rust-scan", progress: 20 });
-    const rust = await runRustAnalyzer(job.data.code);
+    const rust = await runRustForAudit(job.data);
+    const benchmark = benchmarkTokens(job.data.code, {
+      ...rust,
+      staticFindings: rust.findings,
+    });
 
     await job.updateProgress({
-      phase: "llm-review",
+      phase: "ai-review",
       progress: 65,
       findingsCount: rust.findings.length,
     });
-    const ai = await runAiReview(job.data, rust);
+    const ai = await runAiReview(
+      job.data,
+      rust,
+      ephemeralAiConfigs.get(String(job.id)),
+    );
 
     await job.updateProgress({ phase: "completed", progress: 100 });
     return {
       rust,
       ai,
+      benchmark,
       completedAt: new Date().toISOString(),
     };
   },
@@ -274,3 +442,13 @@ export const auditWorker = new Worker<AuditInput>(
     concurrency: Number(process.env.WORKER_CONCURRENCY ?? "4"),
   },
 );
+
+auditWorker.on("completed", (job) => {
+  if (job.id) ephemeralAiConfigs.delete(String(job.id));
+});
+
+auditWorker.on("failed", (job) => {
+  if (job?.id && job.attemptsMade >= (job.opts.attempts ?? 1)) {
+    ephemeralAiConfigs.delete(String(job.id));
+  }
+});
