@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { EventEmitter, setMaxListeners } from "node:events";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { Queue, QueueEvents, Worker } from "bullmq";
@@ -143,6 +144,38 @@ const providerBaseUrls: Record<AiProvider, string | undefined> = {
 const redisHost = process.env.REDIS_HOST ?? "127.0.0.1";
 const redisPort = Number(process.env.REDIS_PORT ?? "6379");
 const redisPassword = process.env.REDIS_PASSWORD || undefined;
+const REDIS_PING_TIMEOUT_MS = 500;
+const MAX_IN_MEMORY_JOBS = 1_000;
+const MEMORY_COMPLETED_RETENTION_MS = 24 * 60 * 60 * 1_000;
+const MEMORY_FAILED_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+const MEMORY_ATTEMPTS = 3;
+const MEMORY_BACKOFF_MS = 2_000;
+
+export type QueueMode = "redis-bullmq" | "in-memory-fallback";
+export type AuditProgress = {
+  phase: "queued" | "rust-scan" | "ai-review" | "completed";
+  progress: number;
+  findingsCount?: number;
+};
+
+export interface InMemoryAuditJob {
+  id: string;
+  status: "waiting" | "active" | "completed" | "failed";
+  progress: AuditProgress;
+  attemptsMade: number;
+  failedReason?: string;
+  returnvalue?: AuditJobResult;
+  createdAt: number;
+  finishedAt?: number;
+}
+
+type ProgressUpdater = (progress: AuditProgress) => Promise<void>;
+
+let activeQueueMode: QueueMode = "in-memory-fallback";
+const inMemoryJobs = new Map<string, InMemoryAuditJob>();
+const memoryRetryTimers = new Set<ReturnType<typeof setTimeout>>();
+export const inMemoryAuditEvents = new EventEmitter();
+setMaxListeners(0, inMemoryAuditEvents);
 
 function createQueueRedisConnection(maxRetriesPerRequest: number | null): Redis {
   return new Redis({
@@ -150,8 +183,8 @@ function createQueueRedisConnection(maxRetriesPerRequest: number | null): Redis 
     port: redisPort,
     password: redisPassword,
     maxRetriesPerRequest,
-    connectTimeout: maxRetriesPerRequest === null ? undefined : 1_000,
-    retryStrategy: maxRetriesPerRequest === null ? undefined : () => null,
+    connectTimeout: 1_000,
+    retryStrategy: (attempt) => Math.min(attempt * 250, 2_000),
     enableReadyCheck: false,
   });
 }
@@ -159,6 +192,14 @@ function createQueueRedisConnection(maxRetriesPerRequest: number | null): Redis 
 export const producerRedisConnection = createQueueRedisConnection(1);
 export const workerRedisConnection = createQueueRedisConnection(null);
 export const queueEventsRedisConnection = createQueueRedisConnection(null);
+
+for (const connection of [
+  producerRedisConnection,
+  workerRedisConnection,
+  queueEventsRedisConnection,
+]) {
+  connection.on("error", () => undefined);
+}
 
 export const auditQueue = new Queue<AuditInput>(AUDIT_QUEUE_NAME, {
   connection: producerRedisConnection,
@@ -173,6 +214,34 @@ export const auditQueue = new Queue<AuditInput>(AUDIT_QUEUE_NAME, {
 export const auditQueueEvents = new QueueEvents(AUDIT_QUEUE_NAME, {
   connection: queueEventsRedisConnection,
 });
+
+auditQueue.on("error", () => undefined);
+auditQueueEvents.on("error", () => undefined);
+
+export async function refreshQueueMode(): Promise<QueueMode> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const ping = producerRedisConnection
+    .ping()
+    .then((result) => result === "PONG")
+    .catch(() => false);
+  const deadline = new Promise<boolean>((resolve) => {
+    timeout = setTimeout(() => resolve(false), REDIS_PING_TIMEOUT_MS);
+  });
+
+  try {
+    activeQueueMode =
+      (await Promise.race([ping, deadline]))
+        ? "redis-bullmq"
+        : "in-memory-fallback";
+    return activeQueueMode;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+export function getInMemoryAuditJob(jobId: string): InMemoryAuditJob | undefined {
+  return inMemoryJobs.get(jobId);
+}
 
 export const ephemeralAiConfigs = new Map<string, AiRequestConfig>();
 
@@ -201,6 +270,10 @@ function resolveRustCommand(): { command: string; args: string[]; cwd: string } 
       root,
       "apps/rust-analyzer/target/release/rust-analyzer.exe",
     );
+    const bundledWindowsBinary = path.resolve(
+      root,
+      "apps/mcp-server/bin/rust-analyzer.exe",
+    );
     const configuredWindowsBinary = configured
       ? path.isAbsolute(configured)
         ? configured
@@ -211,6 +284,7 @@ function resolveRustCommand(): { command: string; args: string[]; cwd: string } 
         ? [configuredWindowsBinary]
         : []),
       defaultWindowsBinary,
+      bundledWindowsBinary,
     ];
     const nativeBinary = nativeCandidates.find((candidate) => existsSync(candidate));
     if (nativeBinary) {
@@ -408,40 +482,157 @@ export async function runAiReview(
   });
 }
 
+async function runAuditPipeline(
+  input: AuditInput,
+  jobId: string,
+  updateProgress: ProgressUpdater,
+): Promise<AuditJobResult> {
+  await updateProgress({ phase: "rust-scan", progress: 20 });
+  const rust = await runRustForAudit(input);
+  const benchmark = benchmarkTokens(input.code, {
+    ...rust,
+    staticFindings: rust.findings,
+  });
+
+  await updateProgress({
+    phase: "ai-review",
+    progress: 65,
+    findingsCount: rust.findings.length,
+  });
+  const ai = await runAiReview(input, rust, ephemeralAiConfigs.get(jobId));
+
+  await updateProgress({ phase: "completed", progress: 100 });
+  return {
+    rust,
+    ai,
+    benchmark,
+    completedAt: new Date().toISOString(),
+  };
+}
+
+function pruneInMemoryJobs(): void {
+  const now = Date.now();
+  for (const [jobId, job] of inMemoryJobs) {
+    if (!job.finishedAt) continue;
+    const retention =
+      job.status === "completed"
+        ? MEMORY_COMPLETED_RETENTION_MS
+        : MEMORY_FAILED_RETENTION_MS;
+    if (now - job.finishedAt > retention) inMemoryJobs.delete(jobId);
+  }
+
+  if (inMemoryJobs.size < MAX_IN_MEMORY_JOBS) return;
+  const terminalJobs = [...inMemoryJobs.values()]
+    .filter((job) => job.finishedAt !== undefined)
+    .sort((left, right) => left.finishedAt! - right.finishedAt!);
+  while (inMemoryJobs.size >= MAX_IN_MEMORY_JOBS && terminalJobs.length > 0) {
+    const oldest = terminalJobs.shift();
+    if (oldest) inMemoryJobs.delete(oldest.id);
+  }
+  if (inMemoryJobs.size >= MAX_IN_MEMORY_JOBS) {
+    throw new Error("In-memory audit queue is full; try again later.");
+  }
+}
+
+function emitMemoryJobEvent(
+  event: "waiting" | "active" | "progress" | "completed" | "failed",
+  jobId: string,
+): void {
+  inMemoryAuditEvents.emit(event, { jobId });
+}
+
+async function processInMemoryAudit(
+  jobId: string,
+  input: AuditInput,
+): Promise<void> {
+  const job = inMemoryJobs.get(jobId);
+  if (!job) return;
+
+  job.status = "active";
+  job.failedReason = undefined;
+  emitMemoryJobEvent("active", jobId);
+  try {
+    job.returnvalue = await runAuditPipeline(input, jobId, async (progress) => {
+      job.progress = progress;
+      emitMemoryJobEvent("progress", jobId);
+    });
+    job.status = "completed";
+    job.finishedAt = Date.now();
+    ephemeralAiConfigs.delete(jobId);
+    emitMemoryJobEvent("completed", jobId);
+  } catch (error) {
+    job.attemptsMade += 1;
+    job.failedReason = error instanceof Error ? error.message : String(error);
+    if (job.attemptsMade < MEMORY_ATTEMPTS) {
+      job.status = "waiting";
+      job.progress = { phase: "queued", progress: 0 };
+      emitMemoryJobEvent("waiting", jobId);
+      const delay = MEMORY_BACKOFF_MS * 2 ** (job.attemptsMade - 1);
+      const timer = setTimeout(() => {
+        memoryRetryTimers.delete(timer);
+        void processInMemoryAudit(jobId, input);
+      }, delay);
+      memoryRetryTimers.add(timer);
+      return;
+    }
+
+    job.status = "failed";
+    job.finishedAt = Date.now();
+    ephemeralAiConfigs.delete(jobId);
+    emitMemoryJobEvent("failed", jobId);
+  }
+}
+
+function enqueueInMemoryAudit(jobId: string, input: AuditInput): void {
+  pruneInMemoryJobs();
+  const job: InMemoryAuditJob = {
+    id: jobId,
+    status: "waiting",
+    progress: { phase: "queued", progress: 0 },
+    attemptsMade: 0,
+    createdAt: Date.now(),
+  };
+  inMemoryJobs.set(jobId, job);
+  emitMemoryJobEvent("waiting", jobId);
+  setImmediate(() => void processInMemoryAudit(jobId, input));
+}
+
+export async function enqueueAuditJob(
+  jobId: string,
+  input: AuditInput,
+): Promise<QueueMode> {
+  if ((await refreshQueueMode()) === "redis-bullmq") {
+    try {
+      await auditQueue.add("audit", input, { jobId });
+      return activeQueueMode;
+    } catch (error) {
+      if ((await refreshQueueMode()) === "redis-bullmq") throw error;
+    }
+  }
+
+  enqueueInMemoryAudit(jobId, input);
+  activeQueueMode = "in-memory-fallback";
+  return activeQueueMode;
+}
+
+export function stopInMemoryQueue(): void {
+  for (const timer of memoryRetryTimers) clearTimeout(timer);
+  memoryRetryTimers.clear();
+}
+
 export const auditWorker = new Worker<AuditInput>(
   AUDIT_QUEUE_NAME,
-  async (job) => {
-    await job.updateProgress({ phase: "rust-scan", progress: 20 });
-    const rust = await runRustForAudit(job.data);
-    const benchmark = benchmarkTokens(job.data.code, {
-      ...rust,
-      staticFindings: rust.findings,
-    });
-
-    await job.updateProgress({
-      phase: "ai-review",
-      progress: 65,
-      findingsCount: rust.findings.length,
-    });
-    const ai = await runAiReview(
-      job.data,
-      rust,
-      ephemeralAiConfigs.get(String(job.id)),
-    );
-
-    await job.updateProgress({ phase: "completed", progress: 100 });
-    return {
-      rust,
-      ai,
-      benchmark,
-      completedAt: new Date().toISOString(),
-    };
-  },
+  async (job) =>
+    runAuditPipeline(job.data, String(job.id), (progress) =>
+      job.updateProgress(progress),
+    ),
   {
     connection: workerRedisConnection,
     concurrency: Number(process.env.WORKER_CONCURRENCY ?? "4"),
   },
 );
+
+auditWorker.on("error", () => undefined);
 
 auditWorker.on("completed", (job) => {
   if (job.id) ephemeralAiConfigs.delete(String(job.id));

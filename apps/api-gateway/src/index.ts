@@ -7,13 +7,19 @@ import {
   auditQueue,
   auditQueueEvents,
   auditWorker,
+  enqueueAuditJob,
   ephemeralAiConfigs,
+  getInMemoryAuditJob,
+  inMemoryAuditEvents,
   producerRedisConnection,
   queueEventsRedisConnection,
+  refreshQueueMode,
+  stopInMemoryQueue,
   workerRedisConnection,
   type AiProvider,
   type AiRequestConfig,
   type AuditInput,
+  type InMemoryAuditJob,
 } from "./queue/auditQueue.js";
 import type { Job } from "bullmq";
 import { dominantLanguage, parseGitHubDiff } from "./services/githubDiff.js";
@@ -93,11 +99,14 @@ app.use(cors({ origin: ["http://localhost:3000"] }));
 app.use("/api/webhooks/github", express.raw({ type: "application/json", limit: "2mb" }));
 app.use(express.json({ limit: "2mb" }));
 
-app.get("/health", (_request, response) => {
-  const redisReady = producerRedisConnection.status === "ready";
+app.get("/health", async (_request, response) => {
+  const queueMode = await refreshQueueMode();
+  const redisReady =
+    queueMode === "redis-bullmq" && producerRedisConnection.status === "ready";
   response.json({
     status: redisReady ? "ok" : "degraded",
     queue: AUDIT_QUEUE_NAME,
+    queueMode,
     redis: {
       host: process.env.REDIS_HOST ?? "127.0.0.1",
       port: Number(process.env.REDIS_PORT ?? "6379"),
@@ -127,8 +136,8 @@ async function enqueueAudit(
   if (aiConfig) ephemeralAiConfigs.set(jobId, aiConfig);
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    const job = await Promise.race([
-      auditQueue.add("audit", input, { jobId }),
+    const queueMode = await Promise.race([
+      enqueueAuditJob(jobId, input),
       new Promise<never>((_resolve, reject) => {
         timeout = setTimeout(
           () => reject(new AuditEnqueueTimeoutError()),
@@ -136,7 +145,7 @@ async function enqueueAudit(
         );
       }),
     ]);
-    response.status(202).json({ jobId: job.id });
+    response.status(202).json({ jobId, queueMode });
   } catch (error) {
     ephemeralAiConfigs.delete(jobId);
     if (error instanceof AuditEnqueueTimeoutError) {
@@ -164,17 +173,6 @@ app.post("/api/audit", async (request: Request, response: Response) => {
     response.status(400).json({ error: aiRequest.error });
     return;
   }
-  if (producerRedisConnection.status !== "ready") {
-    response.status(503).json({
-      error: `Redis is ${producerRedisConnection.status}; cannot enqueue an audit job`,
-      redis: {
-        host: process.env.REDIS_HOST ?? "127.0.0.1",
-        port: Number(process.env.REDIS_PORT ?? "6379"),
-      },
-    });
-    return;
-  }
-
   await enqueueAudit(
     {
       code: body.code,
@@ -225,13 +223,6 @@ app.post("/api/audit/github-pr", async (request: Request, response: Response) =>
     });
     return;
   }
-  if (producerRedisConnection.status !== "ready") {
-    response.status(503).json({
-      error: `Redis is ${producerRedisConnection.status}; cannot enqueue an audit job`,
-    });
-    return;
-  }
-
   const [, owner, repository, pullNumber] = match;
   if (!owner || !repository || !pullNumber) {
     response.status(400).json({ error: "Invalid GitHub pull request URL" });
@@ -313,6 +304,11 @@ app.get("/api/audit/:jobId", async (request: Request, response: Response) => {
     response.status(400).json({ error: "jobId is required" });
     return;
   }
+  const memoryJob = getInMemoryAuditJob(rawJobId);
+  if (memoryJob) {
+    response.json(inMemoryAuditJobSnapshot(memoryJob));
+    return;
+  }
   const job = await auditQueue.getJob(rawJobId);
   if (!job) {
     response.status(404).json({ error: "job not found" });
@@ -335,9 +331,25 @@ async function auditJobSnapshot(job: Job<AuditInput>) {
     progress: job.progress,
     attemptsMade: job.attemptsMade,
     failedReason: job.failedReason,
+    result: status === "completed" ? job.returnvalue : undefined,
     rust: status === "completed" ? job.returnvalue?.rust : undefined,
     ai: status === "completed" ? job.returnvalue?.ai : undefined,
     benchmark: status === "completed" ? job.returnvalue?.benchmark : undefined,
+  };
+}
+
+function inMemoryAuditJobSnapshot(job: InMemoryAuditJob) {
+  return {
+    jobId: job.id,
+    status: job.status,
+    progress: job.progress,
+    attemptsMade: job.attemptsMade,
+    failedReason: job.failedReason,
+    result: job.status === "completed" ? job.returnvalue : undefined,
+    rust: job.status === "completed" ? job.returnvalue?.rust : undefined,
+    ai: job.status === "completed" ? job.returnvalue?.ai : undefined,
+    benchmark:
+      job.status === "completed" ? job.returnvalue?.benchmark : undefined,
   };
 }
 
@@ -347,8 +359,11 @@ app.get("/api/audit/:jobId/stream", async (request: Request, response: Response)
     response.status(400).json({ error: "jobId is required" });
     return;
   }
-  const initialJob = await auditQueue.getJob(rawJobId);
-  if (!initialJob) {
+  const usesMemoryQueue = Boolean(getInMemoryAuditJob(rawJobId));
+  const initialJob = usesMemoryQueue
+    ? undefined
+    : await auditQueue.getJob(rawJobId);
+  if (!usesMemoryQueue && !initialJob) {
     response.status(404).json({ error: "job not found" });
     return;
   }
@@ -364,11 +379,19 @@ app.get("/api/audit/:jobId/stream", async (request: Request, response: Response)
   let closed = false;
   const cleanup = () => {
     clearInterval(heartbeat);
-    auditQueueEvents.off("waiting", onJobEvent);
-    auditQueueEvents.off("active", onJobEvent);
-    auditQueueEvents.off("progress", onJobEvent);
-    auditQueueEvents.off("completed", onJobEvent);
-    auditQueueEvents.off("failed", onJobEvent);
+    if (usesMemoryQueue) {
+      inMemoryAuditEvents.off("waiting", onJobEvent);
+      inMemoryAuditEvents.off("active", onJobEvent);
+      inMemoryAuditEvents.off("progress", onJobEvent);
+      inMemoryAuditEvents.off("completed", onJobEvent);
+      inMemoryAuditEvents.off("failed", onJobEvent);
+    } else {
+      auditQueueEvents.off("waiting", onJobEvent);
+      auditQueueEvents.off("active", onJobEvent);
+      auditQueueEvents.off("progress", onJobEvent);
+      auditQueueEvents.off("completed", onJobEvent);
+      auditQueueEvents.off("failed", onJobEvent);
+    }
   };
   const finish = () => {
     if (closed) return;
@@ -378,6 +401,13 @@ app.get("/api/audit/:jobId/stream", async (request: Request, response: Response)
   };
   const sendSnapshot = async () => {
     if (closed) return;
+    const memoryJob = getInMemoryAuditJob(rawJobId);
+    if (memoryJob) {
+      const snapshot = inMemoryAuditJobSnapshot(memoryJob);
+      response.write(`data: ${JSON.stringify(snapshot)}\n\n`);
+      if (snapshot.status === "completed" || snapshot.status === "failed") finish();
+      return;
+    }
     const job = await auditQueue.getJob(rawJobId);
     if (closed) return;
     if (!job) {
@@ -405,11 +435,19 @@ app.get("/api/audit/:jobId/stream", async (request: Request, response: Response)
     if (!closed) response.write(": keep-alive\n\n");
   }, 15_000);
 
-  auditQueueEvents.on("waiting", onJobEvent);
-  auditQueueEvents.on("active", onJobEvent);
-  auditQueueEvents.on("progress", onJobEvent);
-  auditQueueEvents.on("completed", onJobEvent);
-  auditQueueEvents.on("failed", onJobEvent);
+  if (usesMemoryQueue) {
+    inMemoryAuditEvents.on("waiting", onJobEvent);
+    inMemoryAuditEvents.on("active", onJobEvent);
+    inMemoryAuditEvents.on("progress", onJobEvent);
+    inMemoryAuditEvents.on("completed", onJobEvent);
+    inMemoryAuditEvents.on("failed", onJobEvent);
+  } else {
+    auditQueueEvents.on("waiting", onJobEvent);
+    auditQueueEvents.on("active", onJobEvent);
+    auditQueueEvents.on("progress", onJobEvent);
+    auditQueueEvents.on("completed", onJobEvent);
+    auditQueueEvents.on("failed", onJobEvent);
+  }
   response.on("close", onClose);
   response.write(": connected\n\n");
   try {
@@ -492,10 +530,7 @@ app.use(
 );
 
 const port = Number(process.env.PORT ?? "4000");
-auditQueueEvents.on("error", (error) => {
-  console.error("BullMQ audit progress events error:", error);
-});
-await auditQueueEvents.waitUntilReady();
+await refreshQueueMode();
 const server = app.listen(port, "0.0.0.0", () => {
   console.log(`PolyPulse API listening on http://0.0.0.0:${port}`);
 });
@@ -503,6 +538,7 @@ const server = app.listen(port, "0.0.0.0", () => {
 async function shutdown(signal: string): Promise<void> {
   console.log(`Received ${signal}; shutting down`);
   server.close();
+  stopInMemoryQueue();
   await auditWorker.close();
   await auditQueueEvents.close();
   await auditQueue.close();
