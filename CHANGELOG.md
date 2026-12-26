@@ -1,3 +1,15 @@
+# [1.1.0](https://github.com/repo-tech/polypulse-ai/compare/v1.0.2...v1.1.0) (2026-12-26)
+
+
+### Bug Fixes
+
+* **review:** generate concrete code auto-fixes ([6dce77a](https://github.com/repo-tech/polypulse-ai/commit/6dce77aaf430e716009bc89ab1702927e6e4c718))
+
+
+### Features
+
+* **mcp-server:** add one-command multi-client setup ([9e5b561](https://github.com/repo-tech/polypulse-ai/commit/9e5b56155628d4754c69ee09d5e29d4670f4af52))
+
 ## [1.0.2](https://github.com/repo-tech/polypulse-ai/compare/v1.0.1...v1.0.2) (2026-12-26)
 
 
