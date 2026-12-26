@@ -61,6 +61,12 @@ jobs:
           pattern: polypulse-ai-*
           path: release-artifacts
           merge-multiple: true
+      - name: Bundle analyzer binaries with MCP package
+        run: |
+          mkdir -p apps/mcp-server/bin
+          cp release-artifacts/polypulse apps/mcp-server/bin/rust-analyzer
+          cp release-artifacts/polypulse.exe apps/mcp-server/bin/rust-analyzer.exe
+          chmod +x apps/mcp-server/bin/rust-analyzer
       - name: Inspect release assets
         run: ls -lh release-artifacts
       - name: Publish semantic release
@@ -80,6 +86,12 @@ jobs:
           pattern: polypulse-ai-*
           path: release-artifacts
           merge-multiple: true
+      - name: Bundle analyzer binaries with MCP package
+        run: |
+          mkdir -p apps/mcp-server/bin
+          cp release-artifacts/polypulse apps/mcp-server/bin/rust-analyzer
+          cp release-artifacts/polypulse.exe apps/mcp-server/bin/rust-analyzer.exe
+          chmod +x apps/mcp-server/bin/rust-analyzer
       - name: Prepare version-specific release notes
         shell: bash
         run: |
