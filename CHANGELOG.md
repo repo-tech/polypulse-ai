@@ -1,3 +1,13 @@
+## [1.0.2](https://github.com/repo-tech/polypulse-ai/compare/v1.0.1...v1.0.2) (2026-12-26)
+
+
+### Bug Fixes
+
+* **api-gateway:** add Redis outage fallback and complete results ([8f73bba](https://github.com/repo-tech/polypulse-ai/commit/8f73bba91c7a4e0e581b216d870c4aae6d4c6381))
+* **mcp-server:** package bundled analyzers for npx ([40f9119](https://github.com/repo-tech/polypulse-ai/commit/40f9119c39fdd66957a7dd39a0a42d82eb64e2d7))
+* **release:** bundle analyzer binaries for MCP publishing ([1ee788b](https://github.com/repo-tech/polypulse-ai/commit/1ee788b0cb70a387b9d637a13817babcd83928bf))
+* **web:** hydrate completed SSE results and use npx MCP config ([5f42b12](https://github.com/repo-tech/polypulse-ai/commit/5f42b12c27b12a58f5275970cf15c9ff240e8936))
+
 # Changelog
 
 ## [1.0.1] - 2026-12-26
