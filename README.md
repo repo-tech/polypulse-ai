@@ -2,9 +2,34 @@
 
 ![Rust tests: 17/17 passing](https://img.shields.io/badge/Rust_Tests-17%2F17_Passing-brightgreen)
 ![API tests: 10/10 passing](https://img.shields.io/badge/API_Tests-10%2F10_Passing-brightgreen)
-![Release: v1.0.0](https://img.shields.io/badge/Release-v1.0.0-blue)
+![Release: v1.0.1](https://img.shields.io/badge/Release-v1.0.1-blue)
 
 PolyPulse AI is a polyglot code-audit platform that combines a fast Rust static pre-filter, BullMQ job orchestration, optional structured LLM review, and a local IDE MCP server. The monorepo includes a Next.js dashboard, Express API gateway, Redis queue, OpenTelemetry export, and production Docker Compose/Nginx setup.
+
+[Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
+
+## Architecture at a glance
+
+```mermaid
+flowchart LR
+    Web["Web dashboard"] --> API["Express API + BullMQ"]
+    MCP["Local IDE / MCP"] --> Rust["Rust static pre-filter"]
+    API --> Rust
+    Rust --> Bench["js-tiktoken benchmark"]
+    Bench -->|LLM review when required| LLM["Structured LLM"]
+    LLM --> Result["Findings and suggested fixes"]
+    Bench --> Result
+    API -. OpenTelemetry spans .-> Jaeger["Jaeger"]
+    Rust -. scan duration .-> Jaeger
+    LLM -. review duration .-> Jaeger
+    Result -->|SSE progress/results| Web
+```
+
+## Dashboard & telemetry preview
+
+![PolyPulse AI Dashboard](docs/assets/dashboard-preview.png)
+
+Preview placeholder: add a dashboard screenshot at `docs/assets/dashboard-preview.png` (or replace the image link with a short GIF) when a release capture is available.
 
 ## Highlights
 
@@ -42,15 +67,15 @@ On Linux, build the Rust binary with Cargo before running the same Node script. 
 
 | Language | Common extensions | Representative static checks |
 | --- | --- | --- |
-| JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | Hardcoded secrets, `eval`, `await` in loops, unused declarations |
-| TypeScript | `.ts`, `.tsx`, `.mts`, `.cts` | JavaScript checks plus `any` usage |
-| Rust | `.rs` | Hardcoded secrets, production `unwrap`/`expect`, `unsafe`, cloning in loops |
-| Python | `.py` | Hardcoded secrets, `eval`/`exec`, unsafe pickle, bare `except`, `shell=True` |
-| Go | `.go` | Hardcoded secrets, ignored error assignment, SQL formatting, goroutine lifecycle hints |
-| Java | `.java` | Hardcoded secrets, SQL concatenation, empty catch blocks, production console output |
-| C | `.c`, `.h` | Unsafe memory APIs, allocation leak heuristics |
-| C++ | `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh` | Unsafe memory APIs, raw allocation heuristics |
-| C# | `.cs` | Hardcoded secrets, SQL concatenation, empty catch blocks, production console output |
+| ![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?style=flat&logo=javascript&logoColor=black) | `.js`, `.jsx`, `.mjs`, `.cjs` | Hardcoded secrets, `eval`, `await` in loops, unused declarations |
+| ![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white) | `.ts`, `.tsx`, `.mts`, `.cts` | JavaScript checks plus `any` usage |
+| ![Rust](https://img.shields.io/badge/Rust-000000?style=flat&logo=rust&logoColor=white) | `.rs` | Hardcoded secrets, production `unwrap`/`expect`, `unsafe`, cloning in loops |
+| ![Python](https://img.shields.io/badge/Python-3776AB?style=flat&logo=python&logoColor=white) | `.py` | Hardcoded secrets, `eval`/`exec`, unsafe pickle, bare `except`, `shell=True` |
+| ![Go](https://img.shields.io/badge/Go-00ADD8?style=flat&logo=go&logoColor=white) | `.go` | Hardcoded secrets, ignored error assignment, SQL formatting, goroutine lifecycle hints |
+| ![Java](https://img.shields.io/badge/Java-ED8B00?style=flat&logo=openjdk&logoColor=white) | `.java` | Hardcoded secrets, SQL concatenation, empty catch blocks, production console output |
+| ![C](https://img.shields.io/badge/C-A8B9CC?style=flat&logo=c&logoColor=white) | `.c`, `.h` | Unsafe memory APIs, allocation leak heuristics |
+| ![C++](https://img.shields.io/badge/C%2B%2B-00599C?style=flat&logo=cplusplus&logoColor=white) | `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh` | Unsafe memory APIs, raw allocation heuristics |
+| ![C#](https://img.shields.io/badge/C%23-512BD4?style=flat&logo=csharp&logoColor=white) | `.cs` | Hardcoded secrets, SQL concatenation, empty catch blocks, production console output |
 
 The analyzer uses language-aware source slicing and heuristic static rules; it is not a full compiler or type checker. Unified diffs are scanned on added lines, and test/fixture/snapshot/lock-file context is excluded from optimized LLM context unless a critical secret is found. For a clean change, only concise signatures are retained.
 
