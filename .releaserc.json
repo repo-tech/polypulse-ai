@@ -18,10 +18,8 @@
       "@semantic-release/github",
       {
         "assets": [
-          {
-            "path": "release-artifacts/polypulse-ai-rust-analyzer-*",
-            "label": "PolyPulse AI Rust analyzer binary"
-          }
+          { "path": "release-artifacts/polypulse" },
+          { "path": "release-artifacts/polypulse.exe" }
         ]
       }
     ],

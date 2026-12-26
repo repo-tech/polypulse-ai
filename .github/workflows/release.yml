@@ -16,10 +16,10 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            artifact: linux-x86_64
+            artifact: linux
             binary: rust-analyzer
           - os: windows-latest
-            artifact: windows-x86_64
+            artifact: windows
             binary: rust-analyzer.exe
     runs-on: ${{ matrix.os }}
     steps:
@@ -31,7 +31,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-artifacts
-          asset_name="polypulse-ai-rust-analyzer-${{ matrix.artifact }}"
+          asset_name="polypulse"
           if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
             asset_name="${asset_name}.exe"
           fi
