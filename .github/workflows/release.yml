@@ -3,13 +3,14 @@ name: Release
 on:
   push:
     branches: [main]
+    tags: ["v*"]
 
 permissions:
   contents: write
 
 jobs:
   build-binaries:
-    name: Build Rust analyzer (${{ matrix.artifact }})
+    name: Build PolyPulse analyzer (${{ matrix.artifact }})
     strategy:
       fail-fast: false
       matrix:
@@ -30,16 +31,21 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-artifacts
-          cp "apps/rust-analyzer/target/release/${{ matrix.binary }}" "release-artifacts/rust-analyzer-${{ matrix.artifact }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}"
+          asset_name="polypulse-ai-rust-analyzer-${{ matrix.artifact }}"
+          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
+            asset_name="${asset_name}.exe"
+          fi
+          cp "apps/rust-analyzer/target/release/${{ matrix.binary }}" "release-artifacts/$asset_name"
       - uses: actions/upload-artifact@v4
         with:
-          name: rust-analyzer-${{ matrix.artifact }}
+          name: polypulse-ai-${{ matrix.artifact }}
           path: release-artifacts/*
           if-no-files-found: error
           retention-days: 7
 
   semantic-release:
     name: Semantic version and publish
+    if: github.ref == 'refs/heads/main'
     needs: build-binaries
     runs-on: ubuntu-latest
     steps:
@@ -52,7 +58,7 @@ jobs:
       - run: npm ci
       - uses: actions/download-artifact@v4
         with:
-          pattern: rust-analyzer-*
+          pattern: polypulse-ai-*
           path: release-artifacts
           merge-multiple: true
       - name: Inspect release assets
@@ -61,3 +67,37 @@ jobs:
         run: npm run release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-tag-release:
+    name: Publish tagged PolyPulse release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: polypulse-ai-*
+          path: release-artifacts
+          merge-multiple: true
+      - name: Prepare version-specific release notes
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v version="$version" '
+            BEGIN { target = "## [" version "]" }
+            index($0, target) == 1 { found = 1 }
+            found && /^## \[/ && index($0, target) != 1 { exit }
+            found { print }
+            END { if (!found) exit 1 }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
+      - name: Publish GitHub release and assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: PolyPulse AI ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: release-artifacts/*
+          fail_on_unmatched_files: true
+          overwrite_files: true
