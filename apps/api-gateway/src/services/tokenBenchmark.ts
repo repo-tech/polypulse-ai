@@ -4,8 +4,10 @@ const encoding = getEncoding("cl100k_base");
 const COST_USD_PER_MILLION_TOKENS = 5;
 
 export const COMPACT_REVIEW_SYSTEM_PROMPT = [
-  "Review only semantic bugs not identified by static analysis.",
-  "Return structured findings with severity, title, detail, location, and a ready-to-apply replacement snippet.",
+  "Review the changed code context and validate every supplied static finding.",
+  "Return structured findings with severity, title, detail, location, and a ready-to-apply replacement.",
+  "suggestedAutoFix must contain runnable replacement code in a language-tagged fenced code block, not instructions or placeholder comments.",
+  "For C memory APIs, use a known destination capacity, check snprintf truncation, and preserve the function's error behavior.",
   "Keep fixes minimal; never repeat the full input or produce a unified diff.",
 ].join("\n");
 

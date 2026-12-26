@@ -884,6 +884,21 @@ fn analyze(input: AuditInput, elapsed_start: Instant) -> AnalysisReport {
                 selected.insert(index);
             }
         }
+        let finding_indices: Vec<usize> = selected.iter().copied().collect();
+        for finding_index in finding_indices {
+            let Some(finding_line) = source_lines.get(finding_index) else {
+                continue;
+            };
+            if let Some(signature_index) = (0..finding_index).rev().take(40).find(|index| {
+                source_lines.get(*index).is_some_and(|line| {
+                    line.file_name == finding_line.file_name && !is_test_file(&line.file_name)
+                }) && code_lines
+                    .get(*index)
+                    .is_some_and(|line| !line.is_empty() && is_function_signature(line, language))
+            }) {
+                selected.insert(signature_index);
+            }
+        }
     } else if source_lines
         .iter()
         .any(|line| line.added && !is_test_file(&line.file_name))
@@ -1050,6 +1065,23 @@ mod tests {
             .findings
             .iter()
             .any(|item| item.rule == "unsafe-memory-api"));
+    }
+
+    #[test]
+    fn keeps_enclosing_function_context_for_static_fixes() {
+        let report = run(
+            "c",
+            "src/memory.c",
+            "#include <string.h>\n\nvoid copy_name(char *destination, const char *name) {\n    strcpy(destination, name);\n}",
+        );
+
+        assert!(!report.requires_llm);
+        assert!(report
+            .optimized_context
+            .contains("void copy_name(char *destination, const char *name)"));
+        assert!(report
+            .optimized_context
+            .contains("strcpy(destination, name);"));
     }
 
     #[test]

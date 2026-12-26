@@ -17,7 +17,12 @@ import {
 import {
   buildTargetedStaticFix,
   staticFixSuggestion,
+  type StaticFixContext,
 } from "../services/staticFix.js";
+import {
+  ensureRunnableAutoFix,
+  shouldSkipAiReview,
+} from "../services/aiReviewPolicy.js";
 
 export const AUDIT_QUEUE_NAME = "pr-audit-queue";
 
@@ -375,13 +380,16 @@ function mockReview(
   input: AuditInput,
   rust: RustReport,
 ): Omit<AiReview, "llmReviewDurationMs"> {
+  const fixContext = staticFixContext(input);
   const findings: AiReview["findings"] = rust.findings.slice(0, 8).map((finding) => ({
     severity: finding.severity,
     title: finding.message,
     detail: `${finding.fileName ?? input.fileName}:${finding.line}:${finding.column} · ${finding.rule}.`,
     rule: finding.rule,
     fileName: finding.fileName,
-    autoFix: staticFixSuggestion(finding.rule),
+    autoFix:
+      buildTargetedStaticFix([finding], fixContext) ||
+      staticFixSuggestion(finding.rule),
   }));
 
   if (findings.length === 0) {
@@ -392,14 +400,26 @@ function mockReview(
     });
   }
 
+  const suggestedAutoFix =
+    buildTargetedStaticFix(rust.findings, fixContext) ||
+    "No replacement code is needed because no actionable static finding was reported.";
+
   return {
     summary: `Mock review for ${input.fileName}: ${rust.findings.length} static finding(s), complexity score ${rust.complexityScore}.`,
     findings,
-    autoFix:
-      buildTargetedStaticFix(rust.findings, input.fileName) ||
-      "No targeted static fixes are available. Configure AI Settings or OPENAI_API_KEY for an AI-generated replacement.",
+    autoFix: suggestedAutoFix,
+    suggestedAutoFix,
     mock: true,
     tokensSaved: rust.findings.length * 650,
+  };
+}
+
+function staticFixContext(input: AuditInput): StaticFixContext {
+  return {
+    defaultFileName: input.fileName,
+    defaultLanguage: input.language,
+    defaultCode: input.code,
+    files: input.files,
   };
 }
 
@@ -411,25 +431,6 @@ export async function runAiReview(
   return tracer.startActiveSpan("llm_review_duration", async (span) => {
     const started = performance.now();
     try {
-      if (!rust.requiresLlm) {
-        return {
-          summary: `Static analysis completed for ${input.fileName}; no semantic LLM review was necessary.`,
-          findings: rust.findings.map((finding) => ({
-            severity: finding.severity,
-            title: finding.message,
-            detail: `${finding.fileName ?? input.fileName}:${finding.line}:${finding.column} · ${finding.rule}.`,
-            rule: finding.rule,
-            fileName: finding.fileName,
-            autoFix: staticFixSuggestion(finding.rule),
-          })),
-          autoFix: buildTargetedStaticFix(rust.findings, input.fileName),
-          mock: false,
-          staticOnly: true,
-          tokensSaved: 0,
-          llmReviewDurationMs: performance.now() - started,
-        };
-      }
-
       const config =
         requestConfig ??
         (process.env.OPENAI_API_KEY
@@ -439,19 +440,46 @@ export async function runAiReview(
               apiKey: process.env.OPENAI_API_KEY,
             }
           : undefined);
+      const apiKey =
+        config?.apiKey ??
+        (config?.provider === "openai" ? process.env.OPENAI_API_KEY : undefined) ??
+        (config?.provider === "ollama" ? "ollama" : undefined);
+      if (config && !apiKey) {
+        throw new Error(`An API key is required for the ${config.provider} provider.`);
+      }
+      const hasLiveProvider = Boolean(config);
+
+      if (shouldSkipAiReview(rust.requiresLlm, hasLiveProvider)) {
+        const fixContext = staticFixContext(input);
+        const suggestedAutoFix =
+          buildTargetedStaticFix(rust.findings, fixContext) ||
+          "No replacement code is needed because no actionable static finding was reported.";
+        return {
+          summary: `Static analysis completed for ${input.fileName}; no semantic LLM review was necessary.`,
+          findings: rust.findings.map((finding) => ({
+            severity: finding.severity,
+            title: finding.message,
+            detail: `${finding.fileName ?? input.fileName}:${finding.line}:${finding.column} · ${finding.rule}.`,
+            rule: finding.rule,
+            fileName: finding.fileName,
+            autoFix:
+              buildTargetedStaticFix([finding], fixContext) ||
+              staticFixSuggestion(finding.rule),
+          })),
+          autoFix: suggestedAutoFix,
+          suggestedAutoFix,
+          mock: false,
+          staticOnly: true,
+          tokensSaved: 0,
+          llmReviewDurationMs: performance.now() - started,
+        };
+      }
+
       if (!config) {
         return {
           ...mockReview(input, rust),
           llmReviewDurationMs: performance.now() - started,
         };
-      }
-
-      const apiKey =
-        config.apiKey ??
-        (config.provider === "openai" ? process.env.OPENAI_API_KEY : undefined) ??
-        (config.provider === "ollama" ? "ollama" : undefined);
-      if (!apiKey) {
-        throw new Error(`An API key is required for the ${config.provider} provider.`);
       }
 
       const provider = createOpenAI({
@@ -468,9 +496,21 @@ export async function runAiReview(
 
       span.setAttribute("llm.usage.total_tokens", result.usage.totalTokens);
 
+      const deterministicFix = buildTargetedStaticFix(
+        rust.findings,
+        staticFixContext(input),
+      );
+      const modelFix = result.object.suggestedAutoFix.trim();
+      const suggestedAutoFix = ensureRunnableAutoFix(
+        modelFix,
+        input.language,
+        deterministicFix,
+      );
+
       return {
         ...result.object,
-        autoFix: result.object.suggestedAutoFix,
+        suggestedAutoFix,
+        autoFix: suggestedAutoFix,
         mock: false,
         tokensSaved: Math.max(0, rust.findings.length * 650),
         llmReviewDurationMs: performance.now() - started,
@@ -489,10 +529,6 @@ async function runAuditPipeline(
 ): Promise<AuditJobResult> {
   await updateProgress({ phase: "rust-scan", progress: 20 });
   const rust = await runRustForAudit(input);
-  const benchmark = benchmarkTokens(input.code, {
-    ...rust,
-    staticFindings: rust.findings,
-  });
 
   await updateProgress({
     phase: "ai-review",
@@ -500,6 +536,11 @@ async function runAuditPipeline(
     findingsCount: rust.findings.length,
   });
   const ai = await runAiReview(input, rust, ephemeralAiConfigs.get(jobId));
+  const benchmark = benchmarkTokens(input.code, {
+    ...rust,
+    requiresLlm: !ai.mock && !ai.staticOnly,
+    staticFindings: rust.findings,
+  });
 
   await updateProgress({ phase: "completed", progress: 100 });
   return {
