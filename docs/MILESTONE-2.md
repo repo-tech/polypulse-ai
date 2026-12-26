@@ -49,7 +49,9 @@ $result.jobId
 Invoke-RestMethod "http://127.0.0.1:4000/api/audit/$($result.jobId)"
 ```
 
-Poll the GET endpoint until `status` is `completed` or `failed`.
+The dashboard uses `GET /api/audit/:jobId/stream` (Server-Sent Events) for live
+`queued` → `rust-scan` → `ai-review` → `completed` progress. The GET job endpoint
+remains available as a polling fallback.
 
 ```powershell
 Invoke-RestMethod "http://127.0.0.1:4000/health"
@@ -78,6 +80,31 @@ Wait for Redis to become healthy, stop and restart the API process so it reconne
 ## OpenAI mode
 
 Set `OPENAI_API_KEY` and optionally `OPENAI_MODEL=gpt-4o-mini`, then restart `npm start`.
+The web dashboard also has **AI Provider** settings for OpenAI, Groq, OpenRouter, and
+Ollama. BYOK credentials are saved in browser localStorage and are kept only in the API
+process memory for the duration of the queued job; they are not copied into BullMQ data.
+Keep the API and its worker in the same process when using BYOK. LocalStorage is not
+encrypted, so do not save a key in a shared browser. Ollama must be reachable from the API
+host; override `OLLAMA_BASE_URL` if it is not at `http://127.0.0.1:11434/v1`.
+
+## GitHub PR diff audits and token benchmarks
+
+The API fetches a pull request's `.diff` from GitHub and queues it through the same Rust/AI worker. Public pull requests do not need a token; private repositories require a GitHub token:
+
+```powershell
+$body = @{
+  prUrl = "https://github.com/owner/repository/pull/123"
+  githubToken = "ghp_your_read_only_token"
+} | ConvertTo-Json
+Invoke-RestMethod -Method Post `
+  -Uri "http://127.0.0.1:4000/api/audit/github-pr" `
+  -ContentType "application/json" -Body $body
+```
+
+Completed jobs return a `benchmark` object with real `cl100k_base` token counts, reduction percentage, and estimated savings at $5 per million tokens. Do not save personal GitHub tokens in source-controlled files.
+The Rust context slicer analyzes added diff lines, omits test/fixture/snapshot/lock-file
+context except for critical secrets, and sends a maximum of 20 concise signatures when no
+medium-or-higher static issue is present.
 
 ## Telemetry
 

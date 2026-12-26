@@ -1,0 +1,141 @@
+# PolyPulse AI
+
+![Rust tests: 17/17 passing](https://img.shields.io/badge/Rust_Tests-17%2F17_Passing-brightgreen)
+![API tests: 10/10 passing](https://img.shields.io/badge/API_Tests-10%2F10_Passing-brightgreen)
+![Release: v1.0.0](https://img.shields.io/badge/Release-v1.0.0-blue)
+
+PolyPulse AI is a polyglot code-audit platform that combines a fast Rust static pre-filter, BullMQ job orchestration, optional structured LLM review, and a local IDE MCP server. The monorepo includes a Next.js dashboard, Express API gateway, Redis queue, OpenTelemetry export, and production Docker Compose/Nginx setup.
+
+## Highlights
+
+- Static checks and changed-line context slicing for JavaScript, TypeScript, Rust, Python, Go, Java, C, C++, and C#.
+- GitHub pull request `.diff` auditing and source-code sandbox audits.
+- SSE progress events (`queued`, `rust-scan`, `ai-review`, `completed`) with a browser polling fallback.
+- Real `cl100k_base` token benchmarks and deterministic-only short-circuiting.
+- Optional OpenAI, Groq, OpenRouter, and Ollama reviews with structured findings and suggested fixes.
+- Local Cursor, Windsurf, and Claude Code integration through the Model Context Protocol.
+- Docker Compose services for Redis, PostgreSQL/pgvector, Jaeger, the API, web dashboard, and Nginx.
+
+## Token and latency benchmark
+
+Measured locally using the compiled Rust release analyzer and `js-tiktoken` (`cl100k_base`). Each case was run three times; latency values below are medians. The multi-file case has five TypeScript files and exactly 500 added source lines. The standard baseline tokenizes the complete input plus the verbose review prompt; PolyPulse tokenizes the optimized context and compact prompt, or zero tokens when static findings short-circuit the LLM.
+
+| Scenario | Standard AI tokens | PolyPulse tokens | Tokens saved | Reduction | Rust-reported latency | Host wall latency |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 500-line, five-file PR diff | 3,947 | 604 | 3,343 | 84.7% | 73.760 ms total across five files | 1,439.831 ms |
+| Hardcoded-secret snippet | 67 | 0 | 67 | 100.0% | 16.488 ms | 279.583 ms |
+| Clean tiny snippet | 65 | 64 | 1 | 1.5% | 20.587 ms | 455.248 ms |
+
+Host wall time measures sequential Windows-to-WSL analyzer launches and includes process/WSL startup; it is not the queue-enqueue latency. Rust-reported time is the analyzer's own elapsed duration (summed across the five files for the PR case). These are local fixture measurements, not a general performance guarantee.
+
+Reproduce the benchmark from the repository root:
+
+```powershell
+npm ci --prefix apps/api-gateway
+npm run build:rust
+node scripts\benchmark-release.mjs
+```
+
+On Linux, build the Rust binary with Cargo before running the same Node script. The runner uses a native Windows `.exe` when available and otherwise invokes the Windows-hosted WSL release binary.
+
+## Supported languages
+
+| Language | Common extensions | Representative static checks |
+| --- | --- | --- |
+| JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | Hardcoded secrets, `eval`, `await` in loops, unused declarations |
+| TypeScript | `.ts`, `.tsx`, `.mts`, `.cts` | JavaScript checks plus `any` usage |
+| Rust | `.rs` | Hardcoded secrets, production `unwrap`/`expect`, `unsafe`, cloning in loops |
+| Python | `.py` | Hardcoded secrets, `eval`/`exec`, unsafe pickle, bare `except`, `shell=True` |
+| Go | `.go` | Hardcoded secrets, ignored error assignment, SQL formatting, goroutine lifecycle hints |
+| Java | `.java` | Hardcoded secrets, SQL concatenation, empty catch blocks, production console output |
+| C | `.c`, `.h` | Unsafe memory APIs, allocation leak heuristics |
+| C++ | `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh` | Unsafe memory APIs, raw allocation heuristics |
+| C# | `.cs` | Hardcoded secrets, SQL concatenation, empty catch blocks, production console output |
+
+The analyzer uses language-aware source slicing and heuristic static rules; it is not a full compiler or type checker. Unified diffs are scanned on added lines, and test/fixture/snapshot/lock-file context is excluded from optimized LLM context unless a critical secret is found. For a clean change, only concise signatures are retained.
+
+## Quick start
+
+### Requirements
+
+- Node.js 20 or later and stable Rust/Cargo.
+- Redis for the BullMQ queue.
+- Docker Engine and Docker Compose v2 for the full infrastructure stack.
+
+### Start infrastructure
+
+```powershell
+wsl docker compose up -d
+```
+
+On a Windows host using the Docker Engine inside WSL2, the Compose services bind to all interfaces. Check Redis from PowerShell with `Test-NetConnection 127.0.0.1 -Port 6379` and open Jaeger at `http://localhost:16686`. If localhost forwarding is unavailable, get the WSL address with `wsl hostname -I`.
+
+### Build and run
+
+```powershell
+npm ci --prefix apps/api-gateway
+npm ci --prefix apps/web
+npm ci --prefix apps/mcp-server
+npm run build:rust
+npm run build:all
+npm run test:rust
+npm test --prefix apps/api-gateway
+```
+
+Copy `apps/api-gateway/.env.example` to `.env` in that app directory and set Redis connection values as needed. Start the API (`npm run dev --prefix apps/api-gateway`) and dashboard (`npm run dev --prefix apps/web`). The dashboard is served at `http://localhost:3000`.
+
+Configure `OPENAI_API_KEY` on the gateway for server-side live reviews, or use the dashboard's **AI Provider** settings for per-user BYOK. Without a provider key, semantic reviews use mock mode; deterministic-only findings do not call an LLM.
+
+## Audit inputs and progress
+
+- `POST /api/audit` accepts a source snippet with language and file name.
+- `POST /api/audit/github-pr` accepts a public or token-authorized GitHub pull request URL and fetches its `.diff`.
+- `GET /api/audit/:jobId` returns a status snapshot.
+- `GET /api/audit/:jobId/stream` sends progress snapshots as SSE events.
+
+The web dashboard uses `EventSource` and falls back to status requests when streaming is unavailable. Request and diff input is limited to 1 MB; GitHub PR audits are capped at 100 supported source files.
+
+## BYOK privacy
+
+Provider credentials configured in the browser are stored in that browser's `localStorage` (which is not encrypted) and sent with the audit request. The gateway keeps the key in process memory keyed by the job ID; it is not placed in BullMQ job data or Redis. This design requires the producer and worker to run in the same API process and does not support a distributed producer/worker split for BYOK. Use HTTPS, avoid shared browser profiles, and prefer a server-side secret manager for centrally managed credentials. The server can use `OPENAI_API_KEY` when a request does not provide a key.
+
+## Local IDE MCP server
+
+Build the standalone stdio server with `npm run build --prefix apps/mcp-server`. Configure Cursor, Windsurf, or Claude Code with the compiled MCP server and the repository's Rust analyzer path:
+
+```json
+{
+  "mcpServers": {
+    "polypulse-ai": {
+      "command": "node",
+      "args": ["C:/path/to/polypulse-ai/apps/mcp-server/dist/index.js"],
+      "env": {
+        "POLYPULSE_REPO_ROOT": "C:/path/to/polypulse-ai",
+        "RUST_ANALYZER_PATH": "C:/path/to/polypulse-ai/apps/rust-analyzer/target/release/rust-analyzer.exe"
+      }
+    }
+  }
+}
+```
+
+The server exposes `polypulse_audit_local_diff` for `git diff HEAD` and `polypulse_scan_file` for a supported file within the configured repository. On Linux, set `RUST_ANALYZER_PATH` to the release binary without the `.exe` suffix.
+
+## Production deployment
+
+The production Compose file builds multi-stage API and web images and places Nginx in front of them. The API image includes the Linux Rust analyzer. Use an ALB with TLS for public AWS EC2 deployments; keep Redis and PostgreSQL unexposed and Jaeger bound to loopback. See [docs/architecture.md](docs/architecture.md) and [.env.production.example](.env.production.example).
+
+## Release and verification
+
+Versioned package manifests are set to `1.0.0`. CI runs Rust formatting, Clippy, tests, release build, changed-file dogfooding, and API/MCP/web builds. The release workflow builds Linux and Windows Rust binaries and publishes Conventional Commit releases.
+
+```powershell
+npm run fmt:rust
+npm run clippy:rust
+npm run test:rust
+npm test --prefix apps/api-gateway
+npm run build:all
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
