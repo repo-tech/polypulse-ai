@@ -13,10 +13,12 @@ import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { installMcp, printInstallHelp } from "./install.js";
 
 interface NodeProcess {
   env: Record<string, string | undefined>;
   platform: string;
+  argv: string[];
   cwd(): string;
 }
 
@@ -59,7 +61,7 @@ async function findRepoRoot(start: string): Promise<string> {
   return realpath(nodeGlobal.process.env.POLYPULSE_REPO_ROOT ?? start);
 }
 
-const repoRoot = await findRepoRoot(nodeGlobal.process.cwd());
+let repoRoot = "";
 
 function rustBinaryPath(): string {
   const configured = nodeGlobal.process.env.RUST_ANALYZER_PATH?.trim();
@@ -183,10 +185,19 @@ async function resolveRepoFile(inputPath: string): Promise<string> {
   return resolved;
 }
 
-const server = new McpServer({
-  name: "polypulse-local-auditor",
-  version: "0.1.0",
-});
+const cliArgs = nodeGlobal.process.argv.slice(2);
+if (cliArgs[0] === "install") {
+  if (cliArgs.includes("--help") || cliArgs.includes("-h")) {
+    printInstallHelp();
+  } else {
+    await installMcp(cliArgs.slice(1));
+  }
+} else {
+  repoRoot = await findRepoRoot(nodeGlobal.process.cwd());
+  const server = new McpServer({
+    name: "polypulse-local-auditor",
+    version: "0.1.0",
+  });
 
 server.tool(
   "polypulse_audit_local_diff",
@@ -246,3 +257,4 @@ server.tool(
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
+}

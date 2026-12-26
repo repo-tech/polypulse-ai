@@ -83,3 +83,7 @@ jobs:
       - name: Build and typecheck
         run: npm run build
         working-directory: apps/${{ matrix.app }}
+      - name: Test MCP installer
+        if: matrix.app == 'mcp-server'
+        run: npm test
+        working-directory: apps/mcp-server

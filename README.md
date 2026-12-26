@@ -129,20 +129,25 @@ Provider credentials configured in the browser are stored in that browser's `loc
 
 ## Local IDE MCP server
 
-Configure Cursor, Windsurf, or Claude Code with the published MCP package. `npx` downloads the MCP server and platform-specific Rust analyzer; a repository clone and local Rust installation are not required:
+Connect PolyPulse to supported AI coding clients with one command. The
+installer presents client choices and safely merges the selected entries into
+existing MCP configuration files:
 
-```json
-{
-  "mcpServers": {
-    "polypulse-ai": {
-      "command": "npx",
-      "args": ["-y", "polypulse-mcp"]
-    }
-  }
-}
+```powershell
+npx -y polypulse-mcp install
 ```
 
-The server exposes `polypulse_audit_local_diff` for `git diff HEAD` and `polypulse_scan_file` for a supported file in the current working directory. Set `POLYPULSE_REPO_ROOT` to scan another repository.
+Use `npx -y polypulse-mcp install --all` to configure every supported client,
+or `npx -y polypulse-mcp install --client=vscode,cursor` to choose clients
+without a prompt. Supported clients: GitHub Copilot CLI, VS Code, Cursor,
+Claude Code, Claude Desktop, Windsurf, and Gemini CLI. Windows and Linux use
+the bundled analyzer binaries; no local Rust installation or manual JSON
+editing is required. Restart selected clients after setup.
+
+The server exposes `polypulse_audit_local_diff` for `git diff HEAD` and
+`polypulse_scan_file` for a supported file in the current working directory.
+Running `npx -y polypulse-mcp` directly starts the stdio server; use the
+`install` subcommand to register it with an AI client.
 
 ### From Source
 
