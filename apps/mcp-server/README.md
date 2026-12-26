@@ -1,34 +1,33 @@
-# PolyPulse local IDE MCP server
+# PolyPulse MCP
 
-Build from the monorepo root:
-
-```powershell
-npm install --prefix apps\mcp-server
-npm run build --prefix apps\mcp-server
-```
-
-Build the Rust release binary first:
-
-```powershell
-npm run build:rust
-```
-
-Configure Cursor, Claude Code, or another stdio MCP client from the monorepo root:
+Add this configuration to Cursor, Claude Code, or Windsurf. `npx` downloads the
+server and bundled analyzer on first run; no repository clone or Rust
+installation is required.
 
 ```json
 {
   "mcpServers": {
-    "polypulse": {
-      "command": "node",
-      "args": ["apps/mcp-server/dist/index.js"]
+    "polypulse-ai": {
+      "command": "npx",
+      "args": ["-y", "polypulse-mcp"]
     }
   }
 }
 ```
 
-Tools:
+The server provides `polypulse_audit_local_diff` for uncommitted changes and
+`polypulse_scan_file` for a supported source file in the current working
+directory. Set `POLYPULSE_REPO_ROOT` to scan a different repository.
 
-- `polypulse_audit_local_diff`: scans each supported changed source-file diff from `git diff HEAD`.
-- `polypulse_scan_file`: scans a supported source file inside the configured repository.
+## From Source
 
-The server finds the nearest monorepo root containing `apps/rust-analyzer/Cargo.toml`. Set `POLYPULSE_REPO_ROOT` when the IDE starts in a different directory. On Windows it invokes the WSL release binary with `wsl --exec`; on Linux it runs the native release binary. `RUST_ANALYZER_PATH` overrides the default and can be relative to the repository root or an absolute platform path. Windows also accepts a WSL path such as `/mnt/c/...`.
+From the monorepo root, build the analyzer and MCP server:
+
+```powershell
+npm run build:rust
+npm run build --prefix apps/mcp-server
+```
+
+Configure the MCP client to run
+`apps/mcp-server/dist/index.js`. `RUST_ANALYZER_PATH` can override the bundled
+platform binary when developing locally.

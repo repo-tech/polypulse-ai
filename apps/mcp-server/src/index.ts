@@ -7,7 +7,9 @@ import { promisify } from "node:util";
 // @ts-ignore Node built-ins are declared by the MCP runtime; this keeps the editor type-checking the module in environments without @types/node.
 import path from "node:path";
 // @ts-ignore Node built-ins are declared by the MCP runtime; this keeps the editor type-checking the module in environments without @types/node.
-import { access, realpath, readFile } from "node:fs/promises";
+import { chmod, realpath, readFile } from "node:fs/promises";
+// @ts-ignore Node built-ins are declared by the MCP runtime; this keeps the editor type-checking the module in environments without @types/node.
+import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -48,50 +50,38 @@ const nodeGlobal: PolyPulseNodeGlobal = globalThis as unknown as PolyPulseNodeGl
 
 const execFileAsync = promisify(execFile);
 const MAX_SCAN_BYTES = 1_000_000;
+const packageRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
 
 async function findRepoRoot(start: string): Promise<string> {
-  if (nodeGlobal.process.env.POLYPULSE_REPO_ROOT) {
-    return realpath(nodeGlobal.process.env.POLYPULSE_REPO_ROOT);
-  }
-  let current = await realpath(start);
-  while (true) {
-    try {
-      await access(path.join(current, "apps", "rust-analyzer", "Cargo.toml"));
-      return current;
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) {
-        throw new Error(
-          "Could not locate the PolyPulse monorepo. Set POLYPULSE_REPO_ROOT.",
-        );
-      }
-      current = parent;
-    }
-  }
+  return realpath(nodeGlobal.process.env.POLYPULSE_REPO_ROOT ?? start);
 }
 
 const repoRoot = await findRepoRoot(nodeGlobal.process.cwd());
 
 function rustBinaryPath(): string {
   const configured = nodeGlobal.process.env.RUST_ANALYZER_PATH?.trim();
-  return configured
-    ? path.resolve(repoRoot, configured)
-    : path.join(repoRoot, "apps", "rust-analyzer", "target", "release", "rust-analyzer");
+  if (configured) {
+    return path.isAbsolute(configured)
+      ? configured
+      : path.resolve(repoRoot, configured);
+  }
+  const binaryName =
+    nodeGlobal.process.platform === "win32"
+      ? "rust-analyzer.exe"
+      : "rust-analyzer";
+  return path.join(packageRoot, "bin", binaryName);
 }
 
 function rustCommand(): { command: string; args: string[]; cwd: string } {
   const binary = rustBinaryPath();
-  if (nodeGlobal.process.platform !== "win32") {
-    return {
-      command: binary,
-      args: [],
-      cwd: repoRoot,
-    };
-  }
-
   const configured = nodeGlobal.process.env.RUST_ANALYZER_PATH?.trim();
   const wslBinary =
-    configured && /^\/mnt\/[a-z]\//i.test(configured)
+    nodeGlobal.process.platform === "win32" &&
+    configured &&
+    /^\/mnt\/[a-z]\//i.test(configured)
       ? configured.replace(/\\/g, "/")
       : undefined;
   if (wslBinary) {
@@ -101,15 +91,9 @@ function rustCommand(): { command: string; args: string[]; cwd: string } {
       cwd: repoRoot,
     };
   }
-
-  const match = /^([A-Za-z]):[\\/](.*)$/.exec(binary);
-  if (!match) {
-    throw new Error(`Expected a Windows path for Rust analyzer; received ${binary}`);
-  }
-  const wslBinaryPath = `/mnt/${match[1]!.toLowerCase()}/${match[2]!.replace(/\\/g, "/")}`;
   return {
-    command: "wsl",
-    args: ["--exec", wslBinaryPath],
+    command: binary,
+    args: [],
     cwd: repoRoot,
   };
 }
@@ -123,6 +107,12 @@ async function runAnalyzer(
     throw new Error("Input exceeds the 1 MB analyzer limit.");
   }
   const target = rustCommand();
+  if (
+    nodeGlobal.process.platform !== "win32" &&
+    !nodeGlobal.process.env.RUST_ANALYZER_PATH?.trim()
+  ) {
+    await chmod(target.command, 0o755);
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(target.command, target.args, {
       cwd: target.cwd,

@@ -1,7 +1,8 @@
 {
-  "name": "@polypulse/mcp-server",
-  "version": "1.0.1",
-  "private": true,
+  "name": "polypulse-mcp",
+  "version": "1.0.2",
+  "description": "Sub-15ms Rust static pre-filter & token-saving MCP code auditor for Cursor, Windsurf & Claude Code",
+  "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
@@ -21,5 +22,9 @@
   "bin": {
     "polypulse-mcp": "./dist/index.js"
   },
-  "files": ["dist", "bin"]
+  "files": [
+    "dist",
+    "bin",
+    "README.md"
+  ]
 }
